@@ -1092,6 +1092,18 @@ event to have both :data:`Data.chunk_start` and :data:`Data.chunk_end` set to
 ``True``, in which case it will be the only :class:`Data` event for that chunk
 of data.
 
+If the chunk header carried `chunk extensions
+<https://tools.ietf.org/html/rfc7230#section-4.1.1>`_ (the optional
+``;name=value`` metadata after the chunk size), the raw extension bytes --
+with the introducing ``;`` removed, so ``3;sig=abc`` yields
+``b"sig=abc"`` -- are available as :data:`Data.chunk_ext` on that same
+first :class:`Data` event. The extension is reported exactly once per
+chunk, regardless of how the incoming byte stream is split across reads;
+subsequent :class:`Data` events for the chunk and the first event of
+extension-less chunks carry ``b""``. Like the boundary markers,
+:data:`Data.chunk_ext` is receive-only and is ignored when a
+:class:`Data` event is passed to :meth:`Connection.send`.
+
 Again, it is *strongly encouraged* that you avoid relying on this information
 if at all possible. This functionality should be considered an escape hatch for
 when there is no alternative but to rely on the information, rather than a

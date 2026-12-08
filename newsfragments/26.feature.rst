@@ -1,0 +1,9 @@
+Chunk extensions attached to a chunked transfer-encoding chunk (the
+optional ``;name=value`` metadata after the chunk size) are now parsed,
+validated, and preserved: the raw extension bytes are exposed as
+``Data.chunk_ext`` on the first ``Data`` event emitted for each chunk
+(e.g. the header ``3;sig=abc`` gives ``Data.chunk_ext == b"sig=abc"``).
+The value is ``b""`` on later segments of the same chunk and on chunks
+without extensions, and the field is ignored when sending ``Data``
+events. Malformed chunk extensions still raise a protocol error. This
+addresses `issue #26 <https://github.com/python-hyper/h11/issues/26>`__.

@@ -288,20 +288,44 @@ class Data(Event):
        shouldn't use this attribute at all; see
        :ref:`chunk-delimiters-are-bad` for details.
 
+    .. attribute:: chunk_ext
+
+       The raw chunk extension bytes attached to the chunk this data belongs
+       to, with the introducing ``;`` separator removed -- for example, the
+       chunk header ``3;sig=abc`` yields ``b"sig=abc"``. This is only set on
+       the first :class:`Data` event emitted for each chunk (the one with
+       :attr:`chunk_start` set to ``True``), and appears exactly once even
+       when the chunk's payload is split across arbitrarily many
+       :meth:`Connection.receive_data` calls. Later :class:`Data` events for
+       the same chunk, and the first event of chunks without extensions,
+       carry an explicit empty byte string (``b""``).
+
+       This field is ignored when a Data event is provided to
+       :meth:`Connection.send`: it is receive-only metadata, like
+       :attr:`chunk_start` and :attr:`chunk_end`. Chunk extensions on the
+       zero-length terminating chunk are parsed and validated but are not
+       exposed here.
+
     """
 
-    __slots__ = ("data", "chunk_start", "chunk_end")
+    __slots__ = ("data", "chunk_start", "chunk_end", "chunk_ext")
 
     data: bytes
     chunk_start: bool
     chunk_end: bool
+    chunk_ext: bytes
 
     def __init__(
-        self, data: bytes, chunk_start: bool = False, chunk_end: bool = False
+        self,
+        data: bytes,
+        chunk_start: bool = False,
+        chunk_end: bool = False,
+        chunk_ext: bytes = b"",
     ) -> None:
         object.__setattr__(self, "data", data)
         object.__setattr__(self, "chunk_start", chunk_start)
         object.__setattr__(self, "chunk_end", chunk_end)
+        object.__setattr__(self, "chunk_ext", chunk_ext)
 
     # This is an unhashable type.
     __hash__ = None  # type: ignore

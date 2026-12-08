@@ -54,13 +54,19 @@ ascii status messages -- instead of ``200 OK`` we just say
 us skip carrying around a pointless table of status message strings,
 but I suppose it might be worth fixing at some point.
 
-When parsing chunked encoding, we parse but discard "chunk
-extensions". This is an extremely obscure feature that allows
-arbitrary metadata to be interleaved into a chunked transfer
-stream. This metadata has no standard uses, and proxies are allowed to
-strip it out. I don't think anyone will notice this lack, but it could
-be added if someone really wants it; I just ran out of energy for
-implementing weirdo features no-one uses.
+When parsing chunked encoding, h11 validates and preserves "chunk
+extensions" (the optional ``;name=value`` metadata that can be attached to
+a chunk header, as defined by `RFC 7230 section 4.1.1
+<https://tools.ietf.org/html/rfc7230#section-4.1.1>`_). The raw extension
+bytes of each chunk are exposed on the first :class:`Data` event emitted
+for that chunk via :data:`Data.chunk_ext` (e.g. the header
+``3;sig=abc`` produces ``Data.chunk_ext == b"sig=abc"``); later segments of
+the same chunk and chunks without extensions carry ``b""``. The extension
+is receive-only metadata -- the chunked writer still emits plain
+chunk framing and does not re-encode extensions. This is an extremely
+obscure feature with no standard uses, and proxies are allowed to strip it,
+but the metadata is now available to applications (such as forwarding
+proxies) that need it.
 
 Currently we *do* implement support for "obsolete line folding" when
 reading HTTP headers. This is an optional part of the spec --

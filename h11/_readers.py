@@ -148,6 +148,17 @@ chunk_header_re = re.compile(chunk_header.encode("ascii"))
 class ChunkedReader:
     def __init__(self) -> None:
         self._bytes_in_chunk = 0
+        # True after a chunk header has been parsed until the first Data event
+        # for that chunk has actually been emitted. Kept on the reader rather
+        # than as a local in __call__ so that a header which arrives before
+        # any payload bytes (so the parsing call returns None / NEED_DATA)
+        # doesn't lose the chunk's start marker -- and its extension -- when
+        # the payload bytes arrive later.
+        self._chunk_start = False
+        # Raw chunk-extension bytes (with the leading ";" stripped) for the
+        # chunk whose header was most recently parsed. Only attached to the
+        # chunk's first Data event.
+        self._chunk_ext = b""
         # After reading a chunk, we have to throw away the trailing \r\n.
         # This tracks the bytes that we need to match and throw away.
         self._bytes_to_discard = b""
@@ -183,25 +194,45 @@ class ChunkedReader:
                 "illegal chunk header: {!r}",
                 chunk_header,
             )
-            # XX FIXME: we discard chunk extensions. Does anyone care?
+            # The chunk_header regex validates the chunk-extension grammar;
+            # its chunk_ext capture is the raw extension sequence including
+            # the leading ";". Strip that single separator so Data.chunk_ext
+            # carries the extension bytes themselves (e.g. b"sig=abc" for the
+            # wire header b"3;sig=abc"), and keep them until the chunk's
+            # first Data event is emitted.
+            raw_chunk_ext = matches["chunk_ext"]
+            if not raw_chunk_ext:
+                self._chunk_ext = b""
+            else:
+                assert raw_chunk_ext[:1] == b";"
+                self._chunk_ext = bytes(raw_chunk_ext[1:])
             self._bytes_in_chunk = int(matches["chunk_size"], base=16)
             if self._bytes_in_chunk == 0:
                 self._reading_trailer = True
                 return self(buf)
-            chunk_start = True
-        else:
-            chunk_start = False
+            self._chunk_start = True
         assert self._bytes_in_chunk > 0
         data = buf.maybe_extract_at_most(self._bytes_in_chunk)
         if data is None:
             return None
+        chunk_start = self._chunk_start
+        self._chunk_start = False
+        # The extension is header metadata and is reported only on the chunk's
+        # first Data event; later segments of the same chunk, and the first
+        # event of extension-less chunks, get an explicit empty value.
+        chunk_ext = self._chunk_ext if chunk_start else b""
         self._bytes_in_chunk -= len(data)
         if self._bytes_in_chunk == 0:
             self._bytes_to_discard = b"\r\n"
             chunk_end = True
         else:
             chunk_end = False
-        return Data(data=data, chunk_start=chunk_start, chunk_end=chunk_end)
+        return Data(
+            data=data,
+            chunk_start=chunk_start,
+            chunk_end=chunk_end,
+            chunk_ext=chunk_ext,
+        )
 
     def read_eof(self) -> NoReturn:
         raise RemoteProtocolError(
