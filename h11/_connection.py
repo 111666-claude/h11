@@ -1,5 +1,6 @@
 # This contains the main Connection class. Everything in h11 revolves around
 # this.
+from functools import partial
 from typing import (
     Any,
     Callable,
@@ -23,7 +24,13 @@ from ._events import (
     Response,
 )
 from ._headers import get_comma_header, has_expect_100_continue, set_comma_header
-from ._readers import READERS, ReadersType
+from ._readers import (
+    ChunkedReader,
+    maybe_read_from_IDLE_client,
+    maybe_read_from_SEND_RESPONSE_server,
+    READERS,
+    ReadersType,
+)
 from ._receivebuffer import ReceiveBuffer
 from ._state import (
     _SWITCH_CONNECT,
@@ -162,14 +169,32 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        max_header_count (int or None):
+            The maximum number of header fields allowed in a single
+            request/response header section or chunked trailer. If the peer
+            sends more than this, then :meth:`next_event` will raise
+            :exc:`RemoteProtocolError`. ``None`` (the default) means no
+            limit.
+
+        max_header_bytes (int or None):
+            The maximum total size in bytes of the raw header fields in a
+            single request/response header section or chunked trailer,
+            including line terminators. If the peer sends more than this,
+            then :meth:`next_event` will raise :exc:`RemoteProtocolError`.
+            ``None`` (the default) means no limit.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        max_header_count: Optional[int] = None,
+        max_header_bytes: Optional[int] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
+        self._max_header_count = max_header_count
+        self._max_header_bytes = max_header_bytes
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
@@ -331,11 +356,30 @@ class Connection:
             framing_type, args = _body_framing(
                 cast(bytes, self._request_method), cast(Union[Request, Response], event)
             )
+            if io_dict is READERS and framing_type == "chunked":
+                # The ChunkedReader also parses the trailer, so it needs the
+                # header limits.
+                return ChunkedReader(
+                    max_header_count=self._max_header_count,
+                    max_header_bytes=self._max_header_bytes,
+                )
             return io_dict[SEND_BODY][framing_type](*args)  # type: ignore[index]
         else:
             # General case: the io_dict just has the appropriate reader/writer
             # for this state
-            return io_dict.get((role, state))  # type: ignore[return-value]
+            io_object = io_dict.get((role, state))
+            if io_object in (
+                maybe_read_from_IDLE_client,
+                maybe_read_from_SEND_RESPONSE_server,
+            ):
+                # These readers parse header sections, so bind the configured
+                # header limits.
+                io_object = partial(
+                    io_object,
+                    max_header_count=self._max_header_count,
+                    max_header_bytes=self._max_header_bytes,
+                )
+            return io_object  # type: ignore[return-value]
 
     # This must be called after any action that might have caused
     # self._cstate.states to change.

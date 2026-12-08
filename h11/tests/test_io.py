@@ -1,4 +1,5 @@
-from typing import Any, Callable, Generator, List
+from functools import partial
+from typing import Any, Callable, cast, Generator, List
 
 import pytest
 
@@ -471,6 +472,48 @@ def test_ChunkedReader() -> None:
     # Confirm we check both bytes individually
     t_body_reader(ChunkedReader, b"3\r\nxxx\r_1a\r\n", [LocalProtocolError])
     t_body_reader(ChunkedReader, b"3\r\nxxx_\n1a\r\n", [LocalProtocolError])
+
+
+def test_readers_header_limits() -> None:
+    # Header count limit; tr() checks whole-buffer, byte-by-byte, and
+    # trailing-data inputs, so the limit behaves identically however the
+    # input is chunked.
+    request_reader = cast(Callable[..., Any], READERS[CLIENT, IDLE])
+    response_reader = cast(Callable[..., Any], READERS[SERVER, SEND_RESPONSE])
+    reader: Any = partial(request_reader, max_header_count=1)
+    tr(
+        reader,
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        Request(method="GET", target="/", headers=[("Host", "a")]),
+    )
+    with pytest.raises(LocalProtocolError):
+        reader(makebuf(b"GET / HTTP/1.1\r\nA: b\r\nC: d\r\n\r\n"))
+
+    # Header byte limit: "Host: a\r\n" + the terminating blank line is
+    # exactly 11 bytes
+    reader = partial(request_reader, max_header_bytes=11)
+    tr(
+        reader,
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        Request(method="GET", target="/", headers=[("Host", "a")]),
+    )
+    reader = partial(request_reader, max_header_bytes=10)
+    with pytest.raises(LocalProtocolError):
+        reader(makebuf(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+
+    # The response reader enforces the limits too
+    reader = partial(response_reader, max_header_count=1)
+    with pytest.raises(LocalProtocolError):
+        reader(makebuf(b"HTTP/1.1 200 OK\r\nA: b\r\nC: d\r\n\r\n"))
+
+    # And so does the ChunkedReader, for trailers
+    reader = ChunkedReader(max_header_count=1)
+    assert reader(makebuf(b"0\r\n")) is None
+    with pytest.raises(LocalProtocolError):
+        reader(makebuf(b"A: b\r\nC: d\r\n\r\n"))
+
+    reader = ChunkedReader(max_header_count=1, max_header_bytes=8)
+    assert reader(makebuf(b"0\r\nA: b\r\n\r\n")) == EndOfMessage(headers=[("A", "b")])
 
 
 def test_ContentLengthWriter() -> None:

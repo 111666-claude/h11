@@ -486,6 +486,123 @@ def test_max_incomplete_event_size_countermeasure() -> None:
         c.next_event()
 
 
+def _many_headers(n: int) -> bytes:
+    return b"".join(b"X-H%d: v\r\n" % i for i in range(n))
+
+
+def test_max_header_count_countermeasure() -> None:
+    # 101 headers delivered all at once, with max_incomplete_event_size fixed
+    # at 100 to show that the header count limit is enforced independently of
+    # it (the complete header block is larger than 100 bytes, but the count
+    # limit fires before the incomplete-event-size check ever runs).
+    c = Connection(SERVER, max_incomplete_event_size=100, max_header_count=16)
+    c.receive_data(b"GET / HTTP/1.1\r\n" + _many_headers(101) + b"\r\n")
+    with pytest.raises(RemoteProtocolError):
+        c.next_event()
+
+    # The same input dribbled in arbitrary chunks is rejected the same way
+    c = Connection(SERVER, max_header_count=16)
+    data = b"GET / HTTP/1.1\r\n" + _many_headers(101) + b"\r\n"
+    with pytest.raises(RemoteProtocolError):
+        for i in range(0, len(data), 7):
+            c.receive_data(data[i : i + 7])
+            c.next_event()
+
+    # Exactly 16 headers -- plus a body, which doesn't count against the
+    # header limits -- is fine, again with max_incomplete_event_size=100.
+    c = Connection(SERVER, max_incomplete_event_size=100, max_header_count=16)
+    c.receive_data(
+        b"POST / HTTP/1.1\r\nHost: a\r\n"
+        + _many_headers(14)
+        + b"Content-Length: 5\r\n\r\nhello"
+    )
+    assert get_all_events(c) == [
+        Request(
+            method="POST",
+            target="/",
+            headers=[("Host", "a")]
+            + [("X-H%d" % i, "v") for i in range(14)]
+            + [("Content-Length", "5")],
+        ),
+        Data(data=b"hello"),
+        EndOfMessage(),
+    ]
+
+
+def test_max_header_bytes_countermeasure() -> None:
+    # The header section "Host: a\r\n" + the terminating blank line is
+    # 9 + 2 = 11 raw bytes, so exactly 11 is accepted and 10 is not.
+    c = Connection(SERVER, max_header_bytes=11)
+    c.receive_data(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert get_all_events(c) == [
+        Request(method="GET", target="/", headers=[("Host", "a")]),
+        EndOfMessage(),
+    ]
+
+    c = Connection(SERVER, max_header_bytes=10)
+    c.receive_data(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    with pytest.raises(RemoteProtocolError):
+        c.next_event()
+
+    # The body doesn't count against the header byte limit ("Host: a\r\n" +
+    # "Content-Length: 10000\r\n" + the blank line is exactly 35 bytes)
+    c = Connection(SERVER, max_header_bytes=35)
+    c.receive_data(
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10000\r\n\r\n" + b"a" * 10000
+    )
+    assert get_all_events(c) == [
+        Request(
+            method="POST",
+            target="/",
+            headers=[("Host", "a"), ("Content-Length", "10000")],
+        ),
+        Data(data=b"a" * 10000),
+        EndOfMessage(),
+    ]
+
+
+def test_header_limits_response_and_trailer() -> None:
+    # The limits apply to responses too
+    c = Connection(CLIENT, max_header_count=1)
+    c.send(Request(method="GET", target="/", headers=[("Host", "a")]))
+    c.receive_data(b"HTTP/1.1 200 OK\r\nA: b\r\nC: d\r\n\r\n")
+    with pytest.raises(RemoteProtocolError):
+        c.next_event()
+
+    # And to chunked trailers
+    c = Connection(SERVER, max_header_count=2)
+    c.receive_data(
+        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"5\r\nhello\r\n0\r\nA: b\r\nC: d\r\nE: f\r\n\r\n"
+    )
+    assert c.next_event() == Request(
+        method="POST",
+        target="/",
+        headers=[("Host", "a"), ("Transfer-Encoding", "chunked")],
+    )
+    assert c.next_event() == Data(data=b"hello", chunk_start=True, chunk_end=True)
+    with pytest.raises(RemoteProtocolError):
+        c.next_event()
+
+    # A trailer that fits within the limits is fine. The byte limit covers
+    # every header section: the request's own header section is exactly
+    # 9 + 28 + 2 = 39 bytes, and the trailer ("A: b\r\n" + the terminating
+    # blank line) is 8.
+    c = Connection(SERVER, max_header_count=2, max_header_bytes=39)
+    c.receive_data(
+        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"0\r\nA: b\r\n\r\n"
+    )
+    assert get_all_events(c) == [
+        Request(
+            method="POST",
+            target="/",
+            headers=[("Host", "a"), ("Transfer-Encoding", "chunked")],
+        ),
+        EndOfMessage(headers=[("A", "b")]),
+    ]
+
+
 def test_reuse_simple() -> None:
     p = ConnectionPair()
     p.send(

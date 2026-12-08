@@ -17,7 +17,18 @@
 # - or, for body readers, a dict of per-framing reader factories
 
 import re
-from typing import Any, Callable, Dict, Iterable, NoReturn, Optional, Tuple, Type, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    NoReturn,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+)
 
 from ._abnf import chunk_header, header_field, request_line, status_line
 from ._events import Data, EndOfMessage, InformationalResponse, Request, Response
@@ -69,10 +80,46 @@ def _decode_header_lines(
         yield (matches["field_name"], matches["field_value"])
 
 
+def _check_header_limits(
+    lines: List[bytearray],
+    max_header_count: Optional[int],
+    max_header_bytes: Optional[int],
+    section: str,
+) -> None:
+    # Enforce the optional header-section resource limits. This runs as soon
+    # as the complete header section has been extracted -- before any header
+    # field objects are created -- and depends only on the extracted lines,
+    # so it behaves identically no matter how the input was chunked into
+    # receive_data calls. `lines` must contain only header field lines (i.e.
+    # any request/status line must already have been excluded).
+    if max_header_count is not None and len(lines) > max_header_count:
+        raise LocalProtocolError(
+            "too many headers in {} ({} > {})".format(
+                section, len(lines), max_header_count
+            ),
+            error_status_hint=431,
+        )
+    if max_header_bytes is not None:
+        # Raw size of the header section: each field line plus its line
+        # terminator, plus the blank line that ends the section.
+        header_bytes = sum(len(line) + 2 for line in lines) + 2
+        if header_bytes > max_header_bytes:
+            raise LocalProtocolError(
+                "headers in {} are too large ({} > {} bytes)".format(
+                    section, header_bytes, max_header_bytes
+                ),
+                error_status_hint=431,
+            )
+
+
 request_line_re = re.compile(request_line.encode("ascii"))
 
 
-def maybe_read_from_IDLE_client(buf: ReceiveBuffer) -> Optional[Request]:
+def maybe_read_from_IDLE_client(
+    buf: ReceiveBuffer,
+    max_header_count: Optional[int] = None,
+    max_header_bytes: Optional[int] = None,
+) -> Optional[Request]:
     lines = buf.maybe_extract_lines()
     if lines is None:
         if buf.is_next_line_obviously_invalid_request_line():
@@ -80,6 +127,9 @@ def maybe_read_from_IDLE_client(buf: ReceiveBuffer) -> Optional[Request]:
         return None
     if not lines:
         raise LocalProtocolError("no request line received")
+    _check_header_limits(
+        lines[1:], max_header_count, max_header_bytes, "request headers"
+    )
     matches = validate(
         request_line_re, lines[0], "illegal request line: {!r}", lines[0]
     )
@@ -93,6 +143,8 @@ status_line_re = re.compile(status_line.encode("ascii"))
 
 def maybe_read_from_SEND_RESPONSE_server(
     buf: ReceiveBuffer,
+    max_header_count: Optional[int] = None,
+    max_header_bytes: Optional[int] = None,
 ) -> Union[InformationalResponse, Response, None]:
     lines = buf.maybe_extract_lines()
     if lines is None:
@@ -101,6 +153,9 @@ def maybe_read_from_SEND_RESPONSE_server(
         return None
     if not lines:
         raise LocalProtocolError("no response line received")
+    _check_header_limits(
+        lines[1:], max_header_count, max_header_bytes, "response headers"
+    )
     matches = validate(status_line_re, lines[0], "illegal status line: {!r}", lines[0])
     http_version = (
         b"1.1" if matches["http_version"] is None else matches["http_version"]
@@ -146,18 +201,27 @@ chunk_header_re = re.compile(chunk_header.encode("ascii"))
 
 
 class ChunkedReader:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_header_count: Optional[int] = None,
+        max_header_bytes: Optional[int] = None,
+    ) -> None:
         self._bytes_in_chunk = 0
         # After reading a chunk, we have to throw away the trailing \r\n.
         # This tracks the bytes that we need to match and throw away.
         self._bytes_to_discard = b""
         self._reading_trailer = False
+        self._max_header_count = max_header_count
+        self._max_header_bytes = max_header_bytes
 
     def __call__(self, buf: ReceiveBuffer) -> Union[Data, EndOfMessage, None]:
         if self._reading_trailer:
             lines = buf.maybe_extract_lines()
             if lines is None:
                 return None
+            _check_header_limits(
+                lines, self._max_header_count, self._max_header_bytes, "trailer"
+            )
             return EndOfMessage(headers=list(_decode_header_lines(lines)))
         if self._bytes_to_discard:
             data = buf.maybe_extract_at_most(len(self._bytes_to_discard))

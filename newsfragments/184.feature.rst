@@ -1,0 +1,7 @@
+Added optional ``max_header_count`` and ``max_header_bytes`` arguments to
+:class:`h11.Connection`, which limit the number of header fields and the
+total raw size of the header section (or chunked trailer) of a single
+incoming message, independently of ``max_incomplete_event_size``. Peers
+exceeding either limit are rejected with :exc:`h11.RemoteProtocolError`
+before the headers are parsed. Both default to ``None`` (no limit),
+preserving the existing behavior.
