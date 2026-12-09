@@ -203,6 +203,15 @@ class Connection:
         # transitions, so no need to bother ConnectionState with it:
         self.client_is_waiting_for_100_continue = False
 
+        # Receive-side body discard mode. Armed via discard_body() after a
+        # Request/Response has been parsed; while it is True the ordinary
+        # body reader still runs in full (consuming bytes and advancing and
+        # validating the framing), but the Data events it yields are swallowed
+        # by next_event() instead of being delivered. It is cleared as soon
+        # as the current message's EndOfMessage is processed, so it is scoped
+        # to a single message and can never leak into the next cycle.
+        self._discard_body = False
+
     @property
     def states(self) -> Dict[Type[Sentinel], Type[Sentinel]]:
         """A dictionary like::
@@ -247,6 +256,9 @@ class Connection:
         old_states = dict(self._cstate.states)
         self._cstate.start_next_cycle()
         self._request_method = None
+        # Discard mode is scoped to one message; a cycle reset must never
+        # carry it into the next request/response.
+        self._discard_body = False
         # self.their_http_version gets left alone, since it presumably lasts
         # beyond a single request/response cycle
         assert not self.client_is_waiting_for_100_continue
@@ -407,6 +419,58 @@ class Connection:
         else:
             self._receive_buffer_closed = True
 
+    def discard_body(self) -> None:
+        """Discard the body of the message currently being received.
+
+        Call this after :meth:`next_event` has returned a
+        :class:`Request` or :class:`Response` -- i.e. while the peer's
+        state is :data:`SEND_BODY` -- when you only need the headers and
+        would otherwise have to iterate through every :class:`Data` event
+        just to reach the :class:`EndOfMessage`.
+
+        Once discard mode is armed, :meth:`next_event` keeps driving the
+        ordinary body framing parser. This means that ``Content-Length``
+        counting, chunked framing (chunk sizes, chunk footers, and trailer
+        fields), and EOF-delimited bodies all advance the frame state and
+        consume the wire bytes exactly as in normal event mode; the
+        :class:`Data` events produced along the way are consumed internally
+        and not returned. The message's :class:`EndOfMessage` event is still
+        delivered, complete with any legal trailer headers.
+
+        Framing errors keep their original semantics: a short read followed
+        by EOF, a truncated body, or a malformed chunk footer still makes
+        :meth:`next_event` raise :exc:`RemoteProtocolError` (and puts the
+        peer state into :data:`ERROR`), exactly as if the body had been
+        read event by event.
+
+        Discard mode lasts for exactly one message. When its
+        :class:`EndOfMessage` is processed, ordinary event delivery is
+        restored automatically; the next request/response cycle on the same
+        connection starts in normal mode and cannot inherit the discard
+        setting (and :meth:`start_next_cycle` also clears it defensively).
+
+        Note that this only changes which events h11 delivers: the body
+        bytes still have to be received from the socket and are parsed and
+        consumed by h11, so this does not save network bandwidth or stop
+        the peer from sending the body.
+
+        Raises:
+            LocalProtocolError:
+                If there is no current message body to discard -- for
+                example because the request/response line and headers have
+                not been parsed yet, or because the message has already
+                ended. This is a local programming error, not a peer
+                protocol violation.
+
+        """
+        if self.their_state is not SEND_BODY:
+            raise LocalProtocolError(
+                "can't discard the current body: their_state is {!r}, not "
+                "SEND_BODY; call discard_body() after the Request/Response "
+                "event has been returned by next_event()".format(self.their_state)
+            )
+        self._discard_body = True
+
     def _extract_next_receive_event(
         self,
     ) -> Union[Event, Type[NEED_DATA], Type[PAUSED]]:
@@ -478,21 +542,36 @@ class Connection:
         if self.their_state is ERROR:
             raise RemoteProtocolError("Can't receive data when peer state is ERROR")
         try:
-            event = self._extract_next_receive_event()
-            if event not in [NEED_DATA, PAUSED]:
-                self._process_event(self.their_role, cast(Event, event))
-            if event is NEED_DATA:
-                if len(self._receive_buffer) > self._max_incomplete_event_size:
-                    # 431 is "Request header fields too large" which is pretty
-                    # much the only situation where we can get here
-                    raise RemoteProtocolError(
-                        "Receive buffer too long", error_status_hint=431
-                    )
-                if self._receive_buffer_closed:
-                    # We're still trying to complete some event, but that's
-                    # never going to happen because no more data is coming
-                    raise RemoteProtocolError("peer unexpectedly closed connection")
-            return event
+            # In ordinary mode each call extracts and returns exactly one
+            # event. While discard mode is armed we keep looping over the
+            # same stateful body reader: every Data event is still passed
+            # through _process_event (so the state machine and reader
+            # advances are identical to the event-by-event path) but is
+            # swallowed here, and only the first event that the caller
+            # should see -- usually EndOfMessage, or NEED_DATA/PAUSED when
+            # more input is required -- is returned.
+            while True:
+                event = self._extract_next_receive_event()
+                if event not in [NEED_DATA, PAUSED]:
+                    self._process_event(self.their_role, cast(Event, event))
+                if type(event) is EndOfMessage:
+                    # Discard is scoped to the one message that just ended;
+                    # from the next call on, ordinary event delivery resumes.
+                    self._discard_body = False
+                if self._discard_body and type(event) is Data:
+                    continue
+                if event is NEED_DATA:
+                    if len(self._receive_buffer) > self._max_incomplete_event_size:
+                        # 431 is "Request header fields too large" which is pretty
+                        # much the only situation where we can get here
+                        raise RemoteProtocolError(
+                            "Receive buffer too long", error_status_hint=431
+                        )
+                    if self._receive_buffer_closed:
+                        # We're still trying to complete some event, but that's
+                        # never going to happen because no more data is coming
+                        raise RemoteProtocolError("peer unexpectedly closed connection")
+                return event
         except BaseException as exc:
             self._process_error(self.their_role)
             if isinstance(exc, LocalProtocolError):

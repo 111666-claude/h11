@@ -1,0 +1,15 @@
+Added :meth:`h11.Connection.discard_body`, an explicit receive-side entry
+point for skipping the body of the message currently being received after
+its :class:`~h11.Request` or :class:`~h11.Response` has been parsed. While
+discard mode is armed, ``Content-Length``, chunked (including chunk
+footers and trailing headers), and EOF-delimited framing still advance
+and validate exactly as in ordinary event mode, but the
+:class:`~h11.Data` events are consumed internally instead of being
+delivered; the :class:`~h11.EndOfMessage` event, including any legal
+trailer fields, is still returned. Short reads, truncation, and malformed
+chunk separators keep their original
+:exc:`~h11.RemoteProtocolError` semantics. Discard mode is cleared when
+the message ends and defensively by
+:meth:`~h11.Connection.start_next_cycle`, so the next request/response
+cycle on the same connection returns to the ordinary event stream. The
+default behavior is unchanged for callers that never use the new method.
