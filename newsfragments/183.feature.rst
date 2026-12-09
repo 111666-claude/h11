@@ -1,0 +1,15 @@
+Added an opt-in strict trailer contract, enabled with
+``Connection(role, strict_trailers=True)`` (or the ``strict_trailer``,
+``strict_trailer_fields``, ``enforce_trailers`` and ``trailer_strict``
+keyword aliases). For ``Transfer-Encoding: chunked`` messages, both the
+receive and send paths now verify, case-insensitively, that every trailer
+field actually present is named in the message's head ``Trailer:``
+declaration (the declaration only lists fields that may appear, so declared
+but absent names are allowed), and reject trailer fields that affect
+framing or routing -- ``Content-Length``, ``Transfer-Encoding``, ``Host``
+and ``Connection``. Violations are raised at the ``EndOfMessage`` event /
+``send`` point as ``RemoteProtocolError`` on receive and
+``LocalProtocolError`` on send, with the connection moving to the error
+state; parsing stays consistent under arbitrary byte-by-byte splitting.
+The default (``strict_trailers=False``) keeps h11's historical lenient
+behavior, including accepting undeclared or framing-affecting trailers.

@@ -62,6 +62,43 @@ strip it out. I don't think anyone will notice this lack, but it could
 be added if someone really wants it; I just ran out of energy for
 implementing weirdo features no-one uses.
 
+Trailer fields and the strict trailer contract
+----------------------------------------------
+
+A chunked message may carry a trailer section after the zero-length
+chunk, and the head ``Trailer:`` header declares which field names are
+*allowed* to appear there (the declaration is only a promise that those
+names may show up; none of them is required to). By default h11 keeps its
+historical lenient behavior: it passes whatever trailer fields the peer
+(or your own :class:`~h11.EndOfMessage`) supplies through unchanged,
+without checking them against the declaration.
+
+If you are building a forwarding service that relies on the
+``Trailer:`` declaration to prepare validation ahead of the trailer,
+opt in to the strict contract with ``Connection(role,
+strict_trailers=True)``. In that mode, for every chunked message on both
+the receive and send paths:
+
+* each trailer field that actually appears must be named in the head
+  ``Trailer:`` declaration, compared case-insensitively -- so
+  ``Trailer: X-Sum`` accepts ``X-Sum: yes`` and ``x-sum: yes``, but
+  rejects ``X-Other: no``; and
+* trailer fields that would re-frame or re-route the message are always
+  rejected: ``Content-Length``, ``Transfer-Encoding``, ``Host`` and
+  ``Connection`` (even if they were listed in the declaration).
+
+A message with no trailer fields at all is unaffected, and a declared
+field that never appears is fine. On the receive side a violation is
+reported from :meth:`~h11.Connection.next_event` as
+:class:`~h11.RemoteProtocolError` when the :class:`~h11.EndOfMessage`
+event would be produced; on the send side :meth:`~h11.Connection.send`
+raises :class:`~h11.LocalProtocolError` at the
+:class:`~h11.EndOfMessage` call, before any trailer bytes are written.
+In both cases the connection enters the error state, and the check only
+runs once the complete trailer section has arrived, so feeding the wire
+bytes one at a time (or in any other split) gives the same result.
+Non-chunked framing has no trailer section and is never checked.
+
 Currently we *do* implement support for "obsolete line folding" when
 reading HTTP headers. This is an optional part of the spec --
 conforming HTTP/1.1 implementations MUST NOT send continuation lines,

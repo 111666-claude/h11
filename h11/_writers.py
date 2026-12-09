@@ -7,10 +7,10 @@
 # - a writer
 # - or, for body writers, a dict of framin-dependent writer factories
 
-from typing import Any, Callable, Dict, List, Tuple, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type, Union
 
 from ._events import Data, EndOfMessage, Event, InformationalResponse, Request, Response
-from ._headers import Headers
+from ._headers import check_trailer_fields, Headers
 from ._state import CLIENT, IDLE, SEND_BODY, SEND_RESPONSE, SERVER
 from ._util import LocalProtocolError, Sentinel
 
@@ -99,6 +99,14 @@ class ContentLengthWriter(BodyWriter):
 
 
 class ChunkedWriter(BodyWriter):
+    def __init__(
+        self,
+        declared_trailers: Optional[Set[bytes]] = None,
+        strict_trailers: bool = False,
+    ) -> None:
+        self._strict_trailers = strict_trailers
+        self._declared_trailers = declared_trailers
+
     def send_data(self, data: bytes, write: Writer) -> None:
         # if we encoded 0-length data in the naive way, it would look like an
         # end-of-message.
@@ -109,6 +117,11 @@ class ChunkedWriter(BodyWriter):
         write(b"\r\n")
 
     def send_eom(self, headers: Headers, write: Writer) -> None:
+        if self._strict_trailers:
+            declared = self._declared_trailers
+            if declared is None:
+                declared = set()
+            check_trailer_fields(declared, headers)
         write(b"0\r\n")
         write_headers(headers, write)
 

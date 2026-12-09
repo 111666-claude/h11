@@ -17,10 +17,22 @@
 # - or, for body readers, a dict of per-framing reader factories
 
 import re
-from typing import Any, Callable, Dict, Iterable, NoReturn, Optional, Tuple, Type, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    NoReturn,
+    Optional,
+    Set,
+    Tuple,
+    Type,
+    Union,
+)
 
 from ._abnf import chunk_header, header_field, request_line, status_line
 from ._events import Data, EndOfMessage, InformationalResponse, Request, Response
+from ._headers import check_trailer_fields, Headers
 from ._receivebuffer import ReceiveBuffer
 from ._state import (
     CLIENT,
@@ -146,19 +158,40 @@ chunk_header_re = re.compile(chunk_header.encode("ascii"))
 
 
 class ChunkedReader:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        declared_trailers: Optional[Set[bytes]] = None,
+        strict_trailers: bool = False,
+    ) -> None:
         self._bytes_in_chunk = 0
         # After reading a chunk, we have to throw away the trailing \r\n.
         # This tracks the bytes that we need to match and throw away.
         self._bytes_to_discard = b""
         self._reading_trailer = False
+        # When strict_trailers is enabled, every trailer field must have been
+        # promised by the message's Trailer: declaration (declared_trailers
+        # holds the lowercased names, or None if there was no Trailer: header
+        # at all), and must not be a framing/routing field.
+        self._strict_trailers = strict_trailers
+        self._declared_trailers = declared_trailers
+
+    def _check_trailers(self, headers: Headers) -> None:
+        declared = self._declared_trailers
+        if declared is None:
+            # No Trailer: header at all, so nothing was promised and any
+            # actual trailer field is a violation.
+            declared = set()
+        check_trailer_fields(declared, headers)
 
     def __call__(self, buf: ReceiveBuffer) -> Union[Data, EndOfMessage, None]:
         if self._reading_trailer:
             lines = buf.maybe_extract_lines()
             if lines is None:
                 return None
-            return EndOfMessage(headers=list(_decode_header_lines(lines)))
+            eom = EndOfMessage(headers=list(_decode_header_lines(lines)))
+            if self._strict_trailers:
+                self._check_trailers(eom.headers)
+            return eom
         if self._bytes_to_discard:
             data = buf.maybe_extract_at_most(len(self._bytes_to_discard))
             if data is None:

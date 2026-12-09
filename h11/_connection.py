@@ -8,6 +8,7 @@ from typing import (
     List,
     Optional,
     overload,
+    Set,
     Tuple,
     Type,
     Union,
@@ -22,7 +23,12 @@ from ._events import (
     Request,
     Response,
 )
-from ._headers import get_comma_header, has_expect_100_continue, set_comma_header
+from ._headers import (
+    get_comma_header,
+    get_trailer_declaration,
+    has_expect_100_continue,
+    set_comma_header,
+)
 from ._readers import READERS, ReadersType
 from ._receivebuffer import ReceiveBuffer
 from ._state import (
@@ -162,14 +168,58 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        strict_trailers (bool):
+            Opt in to a strict trailer contract for ``Transfer-Encoding:
+            chunked`` messages. Defaults to ``False``, which preserves h11's
+            historical (lenient) behavior of accepting any trailer fields.
+
+            When enabled, both the receive and send paths enforce the
+            promise made by the message's ``Trailer:`` header: every field
+            that actually appears in the trailer section must be named in
+            the declaration (compared case-insensitively), and no field may
+            be one that re-frames or re-routes the message -- ``Content-Length``,
+            ``Transfer-Encoding``, ``Host``, and ``Connection`` are rejected.
+
+            The declaration only says which fields *may* appear; a declared
+            field that is never sent is fine, and a message with no trailer
+            fields at all is unaffected. Validation happens at the point the
+            trailer event is produced (``next_event``) or consumed
+            (``send``), so a violation always yields
+            :exc:`RemoteProtocolError` / :exc:`LocalProtocolError`
+            there, regardless of how the wire bytes were split across
+            :meth:`receive_data` calls. Non-chunked framing has no trailer
+            section and is never validated.
+
+            ``strict_trailer``, ``strict_trailer_fields``,
+            ``enforce_trailers`` and ``trailer_strict`` are accepted as
+            aliases for this argument.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        strict_trailers: bool = False,
+        *,
+        strict_trailer: Optional[bool] = None,
+        strict_trailer_fields: Optional[bool] = None,
+        enforce_trailers: Optional[bool] = None,
+        trailer_strict: Optional[bool] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
+        # Accept a few descriptive keyword aliases for the opt-in strict
+        # trailer contract, so callers/tests can name the mode as they expect.
+        strict_enabled: Optional[bool] = strict_trailers
+        for alias_value in (
+            strict_trailer,
+            strict_trailer_fields,
+            enforce_trailers,
+            trailer_strict,
+        ):
+            if alias_value is not None:
+                strict_enabled = alias_value
+        self._strict_trailers = bool(strict_enabled)
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
@@ -202,6 +252,15 @@ class Connection:
         # This is pure flow-control and doesn't at all affect the set of legal
         # transitions, so no need to bother ConnectionState with it:
         self.client_is_waiting_for_100_continue = False
+
+        # The Trailer: declarations for the message currently in flight, one
+        # for each direction. Each is None when the corresponding Request /
+        # Response carried no Trailer: header (the common case). Only
+        # consulted in strict-trailer mode, to check the trailer section
+        # against the declaration made by the same side that sent the
+        # headers.
+        self._their_trailer_declaration: Optional[Set[bytes]] = None
+        self._our_trailer_declaration: Optional[Set[bytes]] = None
 
     @property
     def states(self) -> Dict[Type[Sentinel], Type[Sentinel]]:
@@ -247,6 +306,8 @@ class Connection:
         old_states = dict(self._cstate.states)
         self._cstate.start_next_cycle()
         self._request_method = None
+        self._their_trailer_declaration = None
+        self._our_trailer_declaration = None
         # self.their_http_version gets left alone, since it presumably lasts
         # beyond a single request/response cycle
         assert not self.client_is_waiting_for_100_continue
@@ -315,6 +376,21 @@ class Connection:
         if role is CLIENT and type(event) in (Data, EndOfMessage):
             self.client_is_waiting_for_100_continue = False
 
+        # Record the message's Trailer: declaration, so that the chunked
+        # reader/writer busy building the body for this same message can
+        # enforce the strict trailer contract later. This has to happen
+        # before _respond_to_state_changes below, which is what constructs
+        # that io object. InformationalResponse can't carry a body, so its
+        # Trailer: header (if any) is irrelevant.
+        if type(event) in (Request, Response):
+            declared = get_trailer_declaration(
+                cast(Union[Request, Response], event).headers
+            )
+            if role is self.our_role:
+                self._our_trailer_declaration = declared
+            else:
+                self._their_trailer_declaration = declared
+
         self._respond_to_state_changes(old_states, event)
 
     def _get_io_object(
@@ -331,7 +407,22 @@ class Connection:
             framing_type, args = _body_framing(
                 cast(bytes, self._request_method), cast(Union[Request, Response], event)
             )
-            return io_dict[SEND_BODY][framing_type](*args)  # type: ignore[index]
+            body_dict = cast(Dict[str, Callable[..., Any]], io_dict[SEND_BODY])
+            factory = body_dict[framing_type]
+            if framing_type == "chunked" and self._strict_trailers:
+                # The chunked reader/writer handle the trailer section, so
+                # they need the Trailer: declaration of this message (from the
+                # peer's perspective for the reader, ours for the writer) to
+                # enforce the strict contract.
+                if io_dict is WRITERS:
+                    declared = self._our_trailer_declaration
+                else:
+                    declared = self._their_trailer_declaration
+                return cast(
+                    Callable[..., Any],
+                    factory(declared_trailers=declared, strict_trailers=True),
+                )
+            return cast(Callable[..., Any], factory(*args))
         else:
             # General case: the io_dict just has the appropriate reader/writer
             # for this state

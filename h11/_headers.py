@@ -1,5 +1,14 @@
 import re
-from typing import AnyStr, cast, List, overload, Sequence, Tuple, TYPE_CHECKING, Union
+from typing import (
+    List,
+    Optional,
+    overload,
+    Sequence,
+    Set,
+    Tuple,
+    TYPE_CHECKING,
+    Union,
+)
 
 from ._abnf import field_name, field_value
 from ._util import bytesify, LocalProtocolError, validate
@@ -280,3 +289,78 @@ def has_expect_100_continue(request: "Request") -> bool:
         return False
     expect = get_comma_header(request.headers, b"expect")
     return b"100-continue" in expect
+
+
+# Fields that would change message framing or routing if they appeared in the
+# trailer section, and so must never be accepted there. This is a deliberately
+# small, high-confidence subset of RFC 7230 section 4.1.2's forbidden list:
+#
+#   "A sender MUST NOT generate a trailer that contains a field necessary
+#    for message framing (e.g., Transfer-Encoding and Content-Length),
+#    routing (e.g., Host), request modifiers (e.g., controls and conditionals
+#    in Section 5 of [RFC7231]), authentication (e.g., see [RFC7235] and
+#    Section 3.1.2 of [RFC7230]), or response control data (e.g., see
+#    Section 7.1 of [RFC7231])."
+#
+# We concentrate on the framing/routing/hop-by-hop classes, where getting it
+# wrong directly enables request smuggling or cache poisoning.
+_FORBIDDEN_TRAILER_FIELDS = {
+    b"connection",
+    b"content-length",
+    b"host",
+    b"transfer-encoding",
+}
+
+
+def get_trailer_declaration(headers: Headers) -> Optional[Set[bytes]]:
+    """Return the set of lowercased field names declared in ``Trailer:``.
+
+    Returns ``None`` if there is no ``Trailer:`` header at all, which is the
+    common case. An empty declaration (``Trailer:`` with no value) yields an
+    empty set. The declaration is only a promise about which fields *may*
+    appear in the trailer; it doesn't require any of them to actually be sent.
+    """
+    declared: Optional[Set[bytes]] = None
+    for _, found_name, found_value in headers._full_items:
+        if found_name != b"trailer":
+            continue
+        if declared is None:
+            declared = set()
+        for name in found_value.split(b","):
+            name = name.strip()
+            if name:
+                declared.add(name.lower())
+    return declared
+
+
+def check_trailer_fields(
+    declared: Set[bytes],
+    headers: Headers,
+) -> None:
+    """Validate a trailer section against the message's ``Trailer:`` promise.
+
+    Two checks are applied to every trailer field:
+
+    1. It must be named in the ``Trailer:`` declaration (names are compared
+       case-insensitively). Note that the declaration only says what *may*
+       appear; fields listed there that never show up are fine.
+
+    2. It must not be one of the fields that would affect framing or routing
+       (see ``_FORBIDDEN_TRAILER_FIELDS``).
+
+    Any violation raises :exc:`LocalProtocolError`. On the receive path the
+    :class:`Connection` machinery translates this into a
+    :exc:`RemoteProtocolError`; on the send path it is already the right type.
+    """
+    for name, _value in headers:
+        if name in _FORBIDDEN_TRAILER_FIELDS:
+            raise LocalProtocolError(
+                "forbidden trailer field: {!r}".format(bytes(name))
+            )
+        if name not in declared:
+            raise LocalProtocolError(
+                "trailer field {!r} was not declared in the Trailer: header "
+                "(declared: {!r})".format(
+                    bytes(name), b", ".join(sorted(declared)) or b"<none>"
+                )
+            )
