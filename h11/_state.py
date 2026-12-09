@@ -247,7 +247,7 @@ STATE_TRIGGERED_TRANSITIONS: StateTransitionType = {
 
 
 class ConnectionState:
-    def __init__(self) -> None:
+    def __init__(self, max_informational_responses: Optional[int] = None) -> None:
         # Extra bits of state that don't quite fit into the state model.
 
         # If this is False then it enables the automatic DONE -> MUST_CLOSE
@@ -257,6 +257,16 @@ class ConnectionState:
         # This is a subset of {UPGRADE, CONNECT}, containing the proposals
         # made by the client for switching protocols.
         self.pending_switch_proposals: Set[Type[Sentinel]] = set()
+
+        # Per-cycle budget for non-switching informational (1xx) responses.
+        # ``None`` means no limit (the historical, fully permissive
+        # behavior); otherwise at most this many plain InformationalResponse
+        # events may be processed in a single request/response cycle --
+        # the limit itself is inclusive, and the first one beyond it is an
+        # error. Switching 101 responses (annotated with _SWITCH_UPGRADE)
+        # are not counted, and the counter is reset by start_next_cycle().
+        self.max_informational_responses: Optional[int] = max_informational_responses
+        self.informational_response_count = 0
 
         self.states: Dict[Type[Sentinel], Type[Sentinel]] = {CLIENT: IDLE, SERVER: IDLE}
 
@@ -272,6 +282,23 @@ class ConnectionState:
         self.pending_switch_proposals.add(switch_event)
         self._fire_state_triggered_transitions()
 
+    def _count_informational_response(self) -> None:
+        # Called for every plain (i.e. non-switching) InformationalResponse
+        # that passes through the state machine, on both the send and receive
+        # paths. The configured cap is inclusive: reaching it is fine, and the
+        # next 1xx -- the one that would make the count exceed the cap -- is
+        # what raises.
+        self.informational_response_count += 1
+        limit = self.max_informational_responses
+        if limit is not None and self.informational_response_count > limit:
+            raise LocalProtocolError(
+                "too many informational (1xx) responses in this "
+                "request/response cycle: {} received, but "
+                "max_informational_responses={}".format(
+                    self.informational_response_count, limit
+                )
+            )
+
     def process_event(
         self,
         role: Type[Sentinel],
@@ -286,8 +313,14 @@ class ConnectionState:
                     "Received server _SWITCH_UPGRADE event without a pending proposal"
                 )
             _event_type = (event_type, server_switch_event)
-        if server_switch_event is None and _event_type is Response:
-            self.pending_switch_proposals = set()
+        else:
+            # A 101 that actually switches protocols arrives with a
+            # _SWITCH_UPGRADE annotation (handled above) and follows the
+            # normal switch semantics instead of consuming the 1xx budget.
+            if event_type is InformationalResponse:
+                self._count_informational_response()
+            if _event_type is Response:
+                self.pending_switch_proposals = set()
         self._fire_event_triggered_transitions(role, _event_type)
         # Special case: the server state does get to see Request
         # events.
@@ -363,3 +396,5 @@ class ConnectionState:
         assert self.keep_alive
         assert not self.pending_switch_proposals
         self.states = {CLIENT: IDLE, SERVER: IDLE}
+        # The per-cycle 1xx budget starts fresh for the next request/response.
+        self.informational_response_count = 0

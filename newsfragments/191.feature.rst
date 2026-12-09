@@ -1,0 +1,12 @@
+Added an optional ``max_informational_responses`` argument to
+:class:`h11.Connection` (with ``max_1xx_responses`` as an alias), which
+sets a per-request/response-cycle budget for non-switching informational
+responses (``100 Continue``, ``103 Early Hints``, and other ``1xx``
+responses). The limit is inclusive: exactly that many interim responses
+are delivered, and the next one beyond it is rejected with
+:exc:`h11.RemoteProtocolError` on the receive path or
+:exc:`h11.LocalProtocolError` on the send path. The final response is not
+counted, switching ``101`` responses keep their upgrade semantics, and the
+budget resets after :meth:`h11.Connection.start_next_cycle`. It defaults
+to ``None`` (no limit), preserving the previous behavior of delivering
+any number of 1xx responses.
