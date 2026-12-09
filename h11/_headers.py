@@ -14,6 +14,45 @@ except ImportError:
 
 CONTENT_LENGTH_MAX_DIGITS = 20  # allow up to 1 billion TB - 1
 
+# These fields control message framing or request routing, so RFC 7230
+# section 4.1.2 forbids them from appearing in a trailer section. Allowing
+# them would let a trailer disagree with the framing that the header section
+# established, which is a classic request/response smuggling vector.
+FORBIDDEN_TRAILER_FIELDS = frozenset(
+    [
+        b"content-length",
+        b"transfer-encoding",
+        b"host",
+    ]
+)
+
+
+def validate_trailer_headers(
+    trailer_headers: Headers, declared_trailers: List[bytes]
+) -> None:
+    """Apply the strict trailer contract to a chunked message's trailers.
+
+    Every received/sent trailer field must have been advertised by a
+    case-insensitive name in the header section's ``Trailer`` field -- the
+    declaration only says the field *may* appear, so missing fields are fine.
+    Fields that affect framing or routing (see
+    :data:`FORBIDDEN_TRAILER_FIELDS`) are rejected even if declared.
+
+    Raises :class:`LocalProtocolError` on a violation.
+    """
+    declared = {name.lower() for name in declared_trailers}
+    for name, _ in trailer_headers:
+        if name in FORBIDDEN_TRAILER_FIELDS:
+            raise LocalProtocolError(
+                f"illegal trailer field {name!r}: framing/routing fields "
+                "are not allowed in trailers"
+            )
+        if name not in declared:
+            raise LocalProtocolError(
+                f"trailer field {name!r} was not declared in the Trailer "
+                "header field"
+            )
+
 
 # Facts
 # -----

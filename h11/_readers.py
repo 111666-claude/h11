@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, Iterable, NoReturn, Optional, Tuple, Typ
 
 from ._abnf import chunk_header, header_field, request_line, status_line
 from ._events import Data, EndOfMessage, InformationalResponse, Request, Response
+from ._headers import get_comma_header, Headers, validate_trailer_headers
 from ._receivebuffer import ReceiveBuffer
 from ._state import (
     CLIENT,
@@ -146,19 +147,34 @@ chunk_header_re = re.compile(chunk_header.encode("ascii"))
 
 
 class ChunkedReader:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        declared_trailers: Optional[Headers] = None,
+        strict_trailers: bool = False,
+    ) -> None:
         self._bytes_in_chunk = 0
         # After reading a chunk, we have to throw away the trailing \r\n.
         # This tracks the bytes that we need to match and throw away.
         self._bytes_to_discard = b""
         self._reading_trailer = False
+        # Names advertised in the header section's Trailer field, lowercased.
+        # Only consulted when strict trailer checking is enabled.
+        self._declared_trailers = (
+            get_comma_header(declared_trailers, b"trailer")
+            if declared_trailers is not None
+            else []
+        )
+        self._strict_trailers = strict_trailers
 
     def __call__(self, buf: ReceiveBuffer) -> Union[Data, EndOfMessage, None]:
         if self._reading_trailer:
             lines = buf.maybe_extract_lines()
             if lines is None:
                 return None
-            return EndOfMessage(headers=list(_decode_header_lines(lines)))
+            event = EndOfMessage(headers=list(_decode_header_lines(lines)))
+            if self._strict_trailers:
+                validate_trailer_headers(event.headers, self._declared_trailers)
+            return event
         if self._bytes_to_discard:
             data = buf.maybe_extract_at_most(len(self._bytes_to_discard))
             if data is None:

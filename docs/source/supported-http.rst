@@ -42,6 +42,31 @@ whatever). The other headers in RFC 7230 are ``TE:``, ``Trailer:``,
 and ``Via:``; h11 also supports these in the sense that it ignores
 them and that's really all it should be doing.
 
+By default h11 is permissive about chunked trailer fields: whatever
+trailers arrive on an :class:`EndOfMessage` are passed through, whether
+or not the header section's ``Trailer:`` field advertised them, and no
+checking is done on the sender side either. If you want stricter
+handling -- useful when forwarding traffic, where accepting trailers
+that contradict the declared framing can enable request smuggling --
+then construct your :class:`Connection` with
+``Connection(our_role, strict_trailers=True)``. In this mode:
+
+* every trailer field sent or received must have been advertised, by
+  case-insensitive name, in the header section's ``Trailer:`` field (a
+  declaration only means the field *may* appear, so leaving declared
+  fields out is still fine); and
+
+* the framing/routing fields ``Content-Length``,
+  ``Transfer-Encoding``, and ``Host`` are rejected as trailer fields,
+  even if they were declared.
+
+A receive-side violation raises :class:`RemoteProtocolError` when the
+trailer section is parsed, and a send-side violation raises
+:class:`LocalProtocolError` before any bytes for the end-of-message are
+emitted; either way the corresponding connection side moves to
+:data:`ERROR`. The default (strict mode disabled) behavior is unchanged.
+
+
 Transfer-Encoding support: we only know ``chunked``, not ``gzip`` or
 ``deflate``. We're in good company in this: node.js at least doesn't
 handle anything besides ``chunked`` either. So I'm not too worried

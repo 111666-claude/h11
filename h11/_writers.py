@@ -10,7 +10,7 @@
 from typing import Any, Callable, Dict, List, Tuple, Type, Union
 
 from ._events import Data, EndOfMessage, Event, InformationalResponse, Request, Response
-from ._headers import Headers
+from ._headers import get_comma_header, Headers, validate_trailer_headers
 from ._state import CLIENT, IDLE, SEND_BODY, SEND_RESPONSE, SERVER
 from ._util import LocalProtocolError, Sentinel
 
@@ -99,6 +99,16 @@ class ContentLengthWriter(BodyWriter):
 
 
 class ChunkedWriter(BodyWriter):
+    def __init__(
+        self,
+        declared_trailers: Headers = Headers([]),
+        strict_trailers: bool = False,
+    ) -> None:
+        # Names advertised in the header section's Trailer field, lowercased.
+        # Only consulted when strict trailer checking is enabled.
+        self._declared_trailers = get_comma_header(declared_trailers, b"trailer")
+        self._strict_trailers = strict_trailers
+
     def send_data(self, data: bytes, write: Writer) -> None:
         # if we encoded 0-length data in the naive way, it would look like an
         # end-of-message.
@@ -109,6 +119,10 @@ class ChunkedWriter(BodyWriter):
         write(b"\r\n")
 
     def send_eom(self, headers: Headers, write: Writer) -> None:
+        if self._strict_trailers:
+            # Validate before emitting any bytes, so a rejected message leaves
+            # nothing half-written on the wire.
+            validate_trailer_headers(headers, self._declared_trailers)
         write(b"0\r\n")
         write_headers(headers, write)
 

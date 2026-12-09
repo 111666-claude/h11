@@ -1,0 +1,6 @@
+Added an opt-in strict trailer contract. ``Connection`` now accepts a
+``strict_trailers=True`` argument; when enabled, chunked-message trailer
+fields are checked (case-insensitively) against the header section's
+``Trailer`` declaration on both send and receive, and framing/routing
+fields (``Content-Length``, ``Transfer-Encoding``, ``Host``) are rejected
+as trailers even if declared. The default behavior is unchanged.

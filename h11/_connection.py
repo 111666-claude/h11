@@ -162,14 +162,28 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        strict_trailers (bool):
+            Enable the strict trailer contract for chunked messages. When
+            enabled, every trailer field sent or received must have been
+            advertised (case-insensitively) in the header section's
+            ``Trailer`` field -- the declaration only means the field *may*
+            appear, so omitting declared fields is fine. Trailer fields that
+            affect framing or routing (``Content-Length``,
+            ``Transfer-Encoding``, ``Host``) are always rejected in this
+            mode, even if declared. Defaults to ``False``, which keeps the
+            historical permissive behavior where trailer fields are not
+            checked against the ``Trailer`` declaration.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        strict_trailers: bool = False,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
+        self._strict_trailers = strict_trailers
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
@@ -331,7 +345,20 @@ class Connection:
             framing_type, args = _body_framing(
                 cast(bytes, self._request_method), cast(Union[Request, Response], event)
             )
-            return io_dict[SEND_BODY][framing_type](*args)  # type: ignore[index]
+            framing_io_dict = cast(Dict[str, Callable[..., Any]], io_dict[SEND_BODY])
+            factory = framing_io_dict[framing_type]
+            if framing_type == "chunked":
+                # The chunked reader/writer need the header section to know
+                # which trailer fields were declared, plus whether to enforce
+                # the strict trailer contract.
+                io_object = factory(
+                    cast(Union[Request, Response], event).headers,
+                    self._strict_trailers,
+                    *args,
+                )
+            else:
+                io_object = factory(*args)
+            return cast(Optional[Callable[..., Any]], io_object)
         else:
             # General case: the io_dict just has the appropriate reader/writer
             # for this state

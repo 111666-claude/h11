@@ -199,6 +199,197 @@ def test_chunked() -> None:
         assert conn.states == {CLIENT: DONE, SERVER: DONE}
 
 
+class StrictConnectionPair(ConnectionPair):
+    def __init__(self) -> None:
+        self.conn = {
+            CLIENT: Connection(CLIENT, strict_trailers=True),
+            SERVER: Connection(SERVER, strict_trailers=True),
+        }
+        self.other = {CLIENT: SERVER, SERVER: CLIENT}
+
+
+def test_strict_trailers_accepted_when_declared() -> None:
+    # Trailer: X-Sum plus an actual X-Sum trailer passes on both sides.
+    p = StrictConnectionPair()
+    p.send(
+        CLIENT,
+        Request(
+            method="POST",
+            target="/",
+            headers=[
+                ("Host", "example.com"),
+                ("Transfer-Encoding", "chunked"),
+                ("Trailer", "X-Sum"),
+            ],
+        ),
+    )
+    p.send(CLIENT, Data(data=b"1234567890", chunk_start=True, chunk_end=True))
+    data = p.send(CLIENT, EndOfMessage(headers=[("X-Sum", "yes")]))
+    assert data == b"0\r\nX-Sum: yes\r\n\r\n"
+
+    # Declaration only means the field *may* appear: omitting declared
+    # trailers entirely is also fine.
+    p.send(
+        SERVER,
+        Response(
+            status_code=200,
+            headers=[
+                ("Trailer", "X-Sum, X-Other"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+        ),
+    )
+    p.send(SERVER, EndOfMessage())
+
+    for conn in p.conns:
+        assert conn.states == {CLIENT: DONE, SERVER: DONE}
+
+
+def test_strict_trailers_case_insensitive() -> None:
+    p = StrictConnectionPair()
+    p.send(
+        CLIENT,
+        Request(
+            method="POST",
+            target="/",
+            headers=[
+                ("Host", "example.com"),
+                ("Transfer-Encoding", "chunked"),
+                # Lowercase declaration, uppercase actual field name
+                ("Trailer", "x-sum"),
+            ],
+        ),
+    )
+    p.send(CLIENT, EndOfMessage(headers=[("X-SUM", "yes")]))
+
+
+def test_strict_trailers_send_rejects_undeclared() -> None:
+    for declared in ([("Trailer", "X-Sum")], []):
+        c = Connection(CLIENT, strict_trailers=True)
+        headers = [("Host", "example.com"), ("Transfer-Encoding", "chunked")]
+        headers += declared
+        c.send(Request(method="POST", target="/", headers=headers))
+        with pytest.raises(LocalProtocolError):
+            c.send(EndOfMessage(headers=[("X-Other", "no")]))
+        # A failed send puts us in ERROR, nothing was written to the wire
+        assert c.our_state is ERROR
+
+
+def test_strict_trailers_receive_rejects_undeclared() -> None:
+    wire = (
+        b"POST / HTTP/1.1\r\n"
+        b"Host: example.com\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"Trailer: X-Sum\r\n\r\n"
+        b"0\r\nX-Other: no\r\n\r\n"
+    )
+
+    # All data delivered at once
+    s = Connection(SERVER, strict_trailers=True)
+    s.receive_data(wire)
+    assert type(s.next_event()) is Request
+    with pytest.raises(RemoteProtocolError):
+        s.next_event()
+    assert s.their_state is ERROR
+
+    # And one byte at a time: the error and resulting state are identical
+    s = Connection(SERVER, strict_trailers=True)
+    with pytest.raises(RemoteProtocolError):
+        for byte in wire:
+            s.receive_data(bytes([byte]))
+            while True:
+                event = s.next_event()
+                if event in (NEED_DATA, PAUSED):
+                    break
+    assert s.their_state is ERROR
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_strict_trailers_reject_framing_fields(declared: bool) -> None:
+    # Content-Length and Host pass event construction, so the strict
+    # contract gets to reject them at the actual send point.
+    for field in ("Content-Length", "Host"):
+        c = Connection(CLIENT, strict_trailers=True)
+        headers = [("Host", "example.com"), ("Transfer-Encoding", "chunked")]
+        if declared:
+            headers.append(("Trailer", field))
+        c.send(Request(method="POST", target="/", headers=headers))
+        with pytest.raises(LocalProtocolError):
+            c.send(EndOfMessage(headers=[(field, "9")]))
+        assert c.our_state is ERROR
+
+        # Receiving
+        s = Connection(SERVER, strict_trailers=True)
+        head = (
+            b"POST / HTTP/1.1\r\n"
+            b"Host: example.com\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+        )
+        if declared:
+            head += b"Trailer: " + field.encode("ascii") + b"\r\n"
+        s.receive_data(head + b"\r\n0\r\n" + field.encode("ascii") + b": 9\r\n\r\n")
+        assert type(s.next_event()) is Request
+        with pytest.raises(RemoteProtocolError):
+            s.next_event()
+        assert s.their_state is ERROR
+
+    # Transfer-Encoding with a non-chunked value is rejected by header
+    # validation while constructing the EndOfMessage, before send() runs --
+    # it can never reach the wire in either mode.
+    c = Connection(CLIENT, strict_trailers=True)
+    c.send(
+        Request(
+            method="POST",
+            target="/",
+            headers=[
+                ("Host", "example.com"),
+                ("Transfer-Encoding", "chunked"),
+                ("Trailer", "Transfer-Encoding"),
+            ],
+        )
+    )
+    with pytest.raises(LocalProtocolError):
+        EndOfMessage(headers=[("Transfer-Encoding", "9")])
+    # On the wire, a parser-built EndOfMessage carries the field through and
+    # the strict contract rejects it at the trailer event.
+    s = Connection(SERVER, strict_trailers=True)
+    s.receive_data(
+        b"POST / HTTP/1.1\r\n"
+        b"Host: example.com\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"Trailer: Transfer-Encoding\r\n\r\n"
+        b"0\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+    assert type(s.next_event()) is Request
+    with pytest.raises(RemoteProtocolError):
+        s.next_event()
+    assert s.their_state is ERROR
+
+
+def test_lenient_mode_accepts_undeclared_trailers() -> None:
+    # The default (non-strict) behavior is unchanged: undeclared trailers and
+    # framing/routing fields in trailers are accepted on both sides.
+    p = ConnectionPair()
+    p.send(
+        CLIENT,
+        Request(
+            method="POST",
+            target="/",
+            headers=[
+                ("Host", "example.com"),
+                ("Transfer-Encoding", "chunked"),
+                ("Trailer", "X-Sum"),
+            ],
+        ),
+    )
+    data = p.send(
+        CLIENT,
+        EndOfMessage(headers=[("X-Other", "no"), ("Content-Length", "9")]),
+        expect=[EndOfMessage(headers=[("X-Other", "no"), ("Content-Length", "9")])],
+    )
+    assert data == b"0\r\nX-Other: no\r\nContent-Length: 9\r\n\r\n"
+
+
 def test_chunk_boundaries() -> None:
     conn = Connection(our_role=SERVER)
 

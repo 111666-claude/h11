@@ -10,7 +10,12 @@ from .._events import (
     Request,
     Response,
 )
-from .._headers import Headers, normalize_and_validate
+from .._headers import (
+    FORBIDDEN_TRAILER_FIELDS,
+    Headers,
+    normalize_and_validate,
+    validate_trailer_headers,
+)
 from .._readers import (
     _obsolete_line_fold,
     ChunkedReader,
@@ -475,6 +480,91 @@ def test_ChunkedReader() -> None:
     t_body_reader(ChunkedReader, b"3\r\nxxx_\n1a\r\n", [LocalProtocolError])
 
 
+def _trailer_headers(names: List[str]) -> Headers:
+    return normalize_and_validate([("Trailer", ", ".join(names))])
+
+
+def test_validate_trailer_headers() -> None:
+    declared = [b"X-Sum", b"X-Other"]
+
+    # Declared names pass, including different casing on either side
+    validate_trailer_headers(normalize_and_validate([("x-sum", "yes")]), declared)
+    validate_trailer_headers(normalize_and_validate([("X-SUM", "yes")]), declared)
+    # Declaration only says a field *may* appear, so no trailers is fine
+    validate_trailer_headers(Headers([]), declared)
+    # And no declaration at all means nothing may show up, but empty is fine
+    validate_trailer_headers(Headers([]), [])
+
+    # Undeclared fields are rejected
+    with pytest.raises(LocalProtocolError):
+        validate_trailer_headers(normalize_and_validate([("X-Nope", "no")]), declared)
+
+    # Framing/routing fields are always rejected, even when declared
+    for name in FORBIDDEN_TRAILER_FIELDS:
+        with pytest.raises(LocalProtocolError):
+            validate_trailer_headers(
+                normalize_and_validate([(name.decode("ascii"), "9")]),
+                [name],
+            )
+
+
+def test_ChunkedReader_strict_trailers() -> None:
+    # Default reader keeps the historical permissive behavior: undeclared
+    # trailers and framing/routing fields in trailers are accepted.
+    t_body_reader(
+        ChunkedReader,
+        b"0\r\nX-Other: no\r\n\r\n",
+        [EndOfMessage(headers=[("X-Other", "no")])],
+    )
+    t_body_reader(
+        ChunkedReader,
+        b"0\r\nContent-Length: 9\r\n\r\n",
+        [EndOfMessage(headers=[("Content-Length", "9")])],
+    )
+
+    declared = _trailer_headers(["X-Sum"])
+
+    # Declared trailer passes; no trailers also passes despite the declaration
+    t_body_reader(
+        lambda: ChunkedReader(declared, strict_trailers=True),
+        b"0\r\nX-Sum: yes\r\n\r\n",
+        [EndOfMessage(headers=[("X-Sum", "yes")])],
+    )
+    t_body_reader(
+        lambda: ChunkedReader(declared, strict_trailers=True),
+        b"0\r\n\r\n",
+        [EndOfMessage()],
+    )
+    # Case-insensitive matching between declaration and actual field
+    t_body_reader(
+        lambda: ChunkedReader(_trailer_headers(["x-sum"]), strict_trailers=True),
+        b"0\r\nX-SUM: yes\r\n\r\n",
+        [EndOfMessage(headers=[("X-SUM", "yes")])],
+    )
+
+    # Undeclared trailer is rejected, including under incremental reads
+    t_body_reader(
+        lambda: ChunkedReader(declared, strict_trailers=True),
+        b"0\r\nX-Other: no\r\n\r\n",
+        [LocalProtocolError],
+    )
+
+    # Framing/routing fields are rejected even when declared
+    for wire_name, header_name in [
+        (b"Content-Length", b"content-length"),
+        (b"Transfer-Encoding", b"transfer-encoding"),
+        (b"Host", b"host"),
+    ]:
+        t_body_reader(
+            lambda: ChunkedReader(
+                _trailer_headers([header_name.decode("ascii")]),
+                strict_trailers=True,
+            ),
+            b"0\r\n" + wire_name + b": x\r\n\r\n",
+            [LocalProtocolError],
+        )
+
+
 def test_ContentLengthWriter() -> None:
     w = ContentLengthWriter(5)
     assert dowrite(w, Data(data=b"123")) == b"123"
@@ -515,6 +605,43 @@ def test_ChunkedWriter() -> None:
         dowrite(w, EndOfMessage(headers=[("Etag", "asdf"), ("a", "b")]))
         == b"0\r\nEtag: asdf\r\na: b\r\n\r\n"
     )
+
+
+def test_ChunkedWriter_strict_trailers() -> None:
+    # Default writer keeps the historical permissive behavior.
+    w = ChunkedWriter()
+    assert (
+        dowrite(w, EndOfMessage(headers=[("X-Other", "no")]))
+        == b"0\r\nX-Other: no\r\n\r\n"
+    )
+
+    declared = _trailer_headers(["X-Sum"])
+
+    # Declared trailer passes; empty trailers also pass.
+    w = ChunkedWriter(declared, strict_trailers=True)
+    assert dowrite(w, EndOfMessage()) == b"0\r\n\r\n"
+    assert (
+        dowrite(w, EndOfMessage(headers=[("X-Sum", "yes")]))
+        == b"0\r\nX-Sum: yes\r\n\r\n"
+    )
+
+    # Undeclared trailer is rejected before any bytes are emitted.
+    w = ChunkedWriter(declared, strict_trailers=True)
+    out: List[bytes] = []
+    with pytest.raises(LocalProtocolError):
+        w(EndOfMessage(headers=[("X-Other", "no")]), out.append)
+    assert out == []
+
+    # Framing/routing fields are rejected even when declared. Headers are
+    # built directly, because the public EndOfMessage constructor rejects a
+    # non-chunked Transfer-Encoding value before the writer sees it.
+    for name in FORBIDDEN_TRAILER_FIELDS:
+        w = ChunkedWriter(
+            _trailer_headers([name.decode("ascii")]), strict_trailers=True
+        )
+        trailer_headers = Headers([(name, name, b"x")])
+        with pytest.raises(LocalProtocolError):
+            dowrite(w, EndOfMessage(headers=trailer_headers, _parsed=True))
 
 
 def test_Http10Writer() -> None:
