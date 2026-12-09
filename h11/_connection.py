@@ -162,14 +162,48 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        max_informational_responses (int or None):
+            The maximum number of non-switching informational responses
+            (``1xx`` responses such as ``100 Continue`` or ``103 Early
+            Hints``) that may be processed during a single
+            request/response cycle, counting both responses received via
+            :meth:`next_event` and responses sent via :meth:`send`. The
+            limit is inclusive: exactly this many 1xx responses are
+            allowed, and the next one beyond it causes :meth:`next_event`
+            to raise :exc:`RemoteProtocolError` (or :meth:`send` to raise
+            :exc:`LocalProtocolError`). The final (>= 200) response is not
+            counted, and a ``101 Switching Protocols`` response that upgrades
+            the connection follows the normal protocol-switch semantics and
+            is not counted. The budget is reset whenever
+            :meth:`start_next_cycle` begins a new cycle. ``None`` (the
+            default) means no limit, preserving h11's historical behavior
+            of delivering any number of 1xx responses.
+
+            ``max_1xx_responses`` is accepted as an alias for this
+            argument.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        max_informational_responses: Optional[int] = None,
+        max_1xx_responses: Optional[int] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
+        if max_informational_responses is None:
+            max_informational_responses = max_1xx_responses
+        if max_informational_responses is not None and (
+            not isinstance(max_informational_responses, int)
+            or isinstance(max_informational_responses, bool)
+            or max_informational_responses < 0
+        ):
+            raise ValueError(
+                "max_informational_responses must be a non-negative int or "
+                f"None, not {max_informational_responses!r}"
+            )
+        self._max_informational_responses = max_informational_responses
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
@@ -179,7 +213,9 @@ class Connection:
             self.their_role = SERVER
         else:
             self.their_role = CLIENT
-        self._cstate = ConnectionState()
+        self._cstate = ConnectionState(
+            max_informational_responses=max_informational_responses
+        )
 
         # Callables for converting data->events or vice-versa given the
         # current state
