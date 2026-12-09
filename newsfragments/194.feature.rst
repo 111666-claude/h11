@@ -1,0 +1,15 @@
+Added :meth:`h11.Connection.discard_body`, an explicit receive-side
+entry point that discards the body of the message currently being
+received after its :class:`~h11.Request` or :class:`~h11.Response` has
+been parsed. While discard mode is armed, ``Content-Length``, chunked
+(including chunk footers and trailing headers), and EOF-delimited
+framing still advance and validate exactly as in normal event mode, but
+the :class:`~h11.Data` events are consumed internally instead of being
+delivered; the :class:`~h11.EndOfMessage` event (with any legal
+trailer fields) is still returned. Short reads, truncation, and
+malformed chunk separators keep their original
+:exc:`~h11.RemoteProtocolError` semantics. Discard mode is reset when
+the message ends and by :meth:`~h11.Connection.start_next_cycle`, so
+the next request/response cycle on the same connection returns to the
+ordinary event stream. The default behavior is unchanged for callers
+that never use the new method.

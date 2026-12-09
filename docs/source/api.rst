@@ -396,6 +396,7 @@ The Connection object
 
    .. automethod:: receive_data
    .. automethod:: next_event
+   .. automethod:: discard_body
    .. automethod:: send
    .. automethod:: send_with_data_passthrough
    .. automethod:: send_failed
@@ -601,6 +602,49 @@ cases:
   :exc:`LocalProtocolError`. If this use case is important to you, check
   :attr:`Connection.their_http_version` to confirm that the client
   speaks HTTP/1.1 before you attempt to send any trailing headers.
+
+
+.. _discarding-body:
+
+Discarding a message body
+-------------------------
+
+Sometimes an application only needs the headers of an incoming message --
+for example, a server that rejects a request based on its method and path
+before looking at the payload, or a client that only cares about a
+response's status line and headers. In the default event mode, h11 still
+expects you to call :meth:`~Connection.next_event` until the
+:class:`EndOfMessage` event, which means consuming every :class:`Data`
+event as well.
+
+After receiving the :class:`Request` or :class:`Response` event, you can
+call :meth:`~Connection.discard_body` to switch the receive side into
+discard mode for the rest of that message::
+
+   request = conn.next_event()
+   assert type(request) is h11.Request
+   if not want_body(request):
+       conn.discard_body()
+   # Every Data event belonging to the body is now consumed internally;
+   # the next event returned is the EndOfMessage (with any trailers).
+   end_of_message = conn.next_event()
+
+Discard mode does not bypass framing: the same
+:class:`Content-Length`, chunked (including chunk footers and trailer
+fields), and EOF-delimited parsers run, so the frame state advances and
+the wire bytes are consumed exactly as if you had read every
+:class:`Data` event. Truncated bodies, short reads followed by EOF, and
+malformed chunk separators raise the same :exc:`RemoteProtocolError` as
+in normal mode. The :class:`EndOfMessage` event is still delivered, and
+its :attr:`~EndOfMessage.headers` contain any legal trailer fields.
+
+The mode is scoped to a single message: once that message's
+:class:`EndOfMessage` has been processed, normal event delivery resumes
+automatically, and the next request/response cycle on the same
+connection (after :meth:`~Connection.start_next_cycle`) starts in the
+ordinary mode. Discarding only suppresses the delivered
+:class:`Data` events -- the body bytes still arrive over the socket and
+are parsed by h11, so it does not reduce network traffic.
 
 
 .. _keepalive-and-pipelining:
