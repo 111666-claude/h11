@@ -33,18 +33,36 @@ def write_headers(headers: Headers, write: Writer) -> None:
     write(b"\r\n")
 
 
-def write_request(request: Request, write: Writer) -> None:
-    if request.http_version != b"1.1":
+def write_request(
+    request: Request, write: Writer, *, allow_http10: bool = False
+) -> None:
+    # h11 normally only emits HTTP/1.1. The opt-in HTTP/1.0 keep-alive mode
+    # lets callers that are deliberately talking to an old HTTP/1.0 peer emit
+    # a legal HTTP/1.0 request line instead of being forced to rewrite it.
+    if request.http_version == b"1.1":
+        version = b"1.1"
+    elif request.http_version == b"1.0" and allow_http10:
+        version = b"1.0"
+    else:
         raise LocalProtocolError("I only send HTTP/1.1")
-    write(b"%s %s HTTP/1.1\r\n" % (request.method, request.target))
+    write(b"%s %s HTTP/%s\r\n" % (request.method, request.target, version))
     write_headers(request.headers, write)
 
 
 # Shared between InformationalResponse and Response
 def write_any_response(
-    response: Union[InformationalResponse, Response], write: Writer
+    response: Union[InformationalResponse, Response],
+    write: Writer,
+    *,
+    allow_http10: bool = False,
 ) -> None:
-    if response.http_version != b"1.1":
+    # See write_request: HTTP/1.0 status lines are only emitted when the
+    # connection was explicitly configured for HTTP/1.0 keep-alive support.
+    if response.http_version == b"1.1":
+        version = b"1.1"
+    elif response.http_version == b"1.0" and allow_http10:
+        version = b"1.0"
+    else:
         raise LocalProtocolError("I only send HTTP/1.1")
     status_bytes = str(response.status_code).encode("ascii")
     # We don't bother sending ascii status messages like "OK"; they're
@@ -55,7 +73,7 @@ def write_any_response(
     # from stdlib's http.HTTPStatus table. Or maybe just steal their enums
     # (either by import or copy/paste). We already accept them as status codes
     # since they're of type IntEnum < int.
-    write(b"HTTP/1.1 %s %s\r\n" % (status_bytes, response.reason))
+    write(b"HTTP/%s %s %s\r\n" % (version, status_bytes, response.reason))
     write_headers(response.headers, write)
 
 
