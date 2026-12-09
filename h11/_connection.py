@@ -23,7 +23,13 @@ from ._events import (
     Response,
 )
 from ._headers import get_comma_header, has_expect_100_continue, set_comma_header
-from ._readers import READERS, ReadersType
+from ._readers import (
+    ChunkedReader,
+    ContentLengthReader,
+    Http10Reader,
+    READERS,
+    ReadersType,
+)
 from ._receivebuffer import ReceiveBuffer
 from ._state import (
     _SWITCH_CONNECT,
@@ -92,7 +98,7 @@ def _keep_alive(event: Union[Request, Response]) -> bool:
 
 def _body_framing(
     request_method: bytes, event: Union[Request, Response]
-) -> Tuple[str, Union[Tuple[()], Tuple[int]]]:
+) -> Tuple[str, Tuple[int, ...]]:
     # Called when we enter SEND_BODY to figure out framing information for
     # this body.
     #
@@ -100,7 +106,7 @@ def _body_framing(
     assert type(event) in (Request, Response)
     # Returns one of:
     #
-    #    ("content-length", count)
+    #    ("content-length", (count,))
     #    ("chunked", ())
     #    ("http/1.0", ())
     #
@@ -162,14 +168,32 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        max_body_size (int or None):
+            An optional cumulative budget, in actual message-body octets,
+            for each incoming request or response. It is counted from the
+            payload bytes delivered in :class:`Data` events only, so the
+            Content-Length, chunked (including chunk metadata and trailers),
+            and EOF-delimited (HTTP/1.0) framing paths are all limited
+            identically. The limit is inclusive: a body whose total length
+            is exactly ``max_body_size`` is accepted, and the first body
+            read that would make the cumulative count exceed it causes
+            :meth:`next_event` to raise :exc:`RemoteProtocolError` (with
+            ``error_status_hint=413``). The counter starts at zero for every
+            new request/response, so a keep-alive connection gets a fresh
+            budget for each cycle (via :meth:`start_next_cycle` or the next
+            parsed message). ``None`` (the default) means no body budget,
+            preserving h11's historical behavior.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        max_body_size: Optional[int] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
+        self._max_body_size = max_body_size
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
@@ -331,6 +355,19 @@ class Connection:
             framing_type, args = _body_framing(
                 cast(bytes, self._request_method), cast(Union[Request, Response], event)
             )
+            if io_dict is READERS:
+                # Construct the receive-side body reader directly so the
+                # optional cumulative body budget can be passed to every
+                # framing. The READERS[SEND_BODY] table maps these same
+                # framing types to the same classes.
+                if framing_type == "content-length":
+                    return ContentLengthReader(
+                        args[0], max_body_size=self._max_body_size
+                    )
+                if framing_type == "chunked":
+                    return ChunkedReader(max_body_size=self._max_body_size)
+                assert framing_type == "http/1.0"
+                return Http10Reader(max_body_size=self._max_body_size)
             return io_dict[SEND_BODY][framing_type](*args)  # type: ignore[index]
         else:
             # General case: the io_dict just has the appropriate reader/writer
