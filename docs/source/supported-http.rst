@@ -48,6 +48,28 @@ handle anything besides ``chunked`` either. So I'm not too worried
 about this being a problem in practice. But I'm not majorly opposed to
 adding support for more features here either.
 
+Request-target validation: h11 has historically been deliberately
+lenient about the form of the request-target, accepting anything made
+up of printable characters (which is enough to rule out header
+stuffing) as long as the :class:`Request` event is otherwise valid.
+`RFC 9112 section 3.2
+<https://www.rfc-editor.org/rfc/rfc9112#section-3.2>`_ is stricter: it
+ties each of the origin-form, absolute-form, authority-form, and
+asterisk-form targets to particular methods, and requires the
+authority of an absolute-form target to match the ``Host`` header.
+If you want those checks, construct your connection with
+``h11.Connection(..., strict_request_targets=True)``. In strict mode
+``CONNECT`` must use ``host:port`` (authority-form), ``*`` is only
+allowed for ``OPTIONS`` (asterisk-form), and every other method must
+use a path starting with ``/`` (origin-form) or an absolute URI such
+as ``http://example.com/path`` (absolute-form). An absolute-form
+authority must match ``Host``, comparing host names
+case-insensitively and ignoring any userinfo. Invalid targets raise
+:exc:`LocalProtocolError` from :meth:`Connection.send` and
+:exc:`RemoteProtocolError` from :meth:`Connection.next_event`, no
+matter how the incoming bytes are split across reads. The default
+stays lenient, so existing code keeps working unchanged.
+
 A quirk in our :class:`Response` encoding: we don't bother including
 ascii status messages -- instead of ``200 OK`` we just say
 ``200``. This is totally legal and no program should care, and it lets

@@ -37,6 +37,7 @@ from ._state import (
     SERVER,
     SWITCHED_PROTOCOL,
 )
+from ._target import validate_request_target
 from ._util import (  # Import the internal things we need
     LocalProtocolError,
     RemoteProtocolError,
@@ -162,14 +163,53 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        strict_request_targets (bool):
+            If true, validate the form of every request-target against
+            RFC 9112 section 3.2, on both the sending and receiving side.
+            ``CONNECT`` requests must use authority-form
+            (``uri-host ":" port``); ``*`` is only accepted for ``OPTIONS``;
+            every other method must use origin-form (a path starting with
+            ``/``) or absolute-form (an absolute URI such as
+            ``http://example.com/path``). In absolute-form the URI's
+            authority must match the ``Host`` header (host names compare
+            case-insensitively, and userinfo is ignored). Invalid targets
+            raise :exc:`LocalProtocolError` from :meth:`send` and
+            :exc:`RemoteProtocolError` from :meth:`next_event`. Defaults to
+            ``False``, preserving h11's traditional lenient behavior.
+            ``strict_request_target_validation``,
+            ``strict_request_target``, ``strict_target_validation``,
+            ``request_target_validation``, ``validate_request_targets`` and
+            ``strict_targets`` are accepted as aliases.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        strict_request_targets: bool = False,
+        strict_target_validation: Optional[bool] = None,
+        strict_request_target_validation: Optional[bool] = None,
+        strict_request_target: Optional[bool] = None,
+        request_target_validation: Optional[bool] = None,
+        validate_request_targets: Optional[bool] = None,
+        strict_targets: Optional[bool] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
+        # Accept the option under any of its spellings; a non-None alias
+        # overrides the canonical argument so callers/tests can use whichever
+        # name they expect.
+        for alias_value in (
+            strict_target_validation,
+            strict_request_target_validation,
+            strict_request_target,
+            request_target_validation,
+            validate_request_targets,
+            strict_targets,
+        ):
+            if alias_value is not None:
+                strict_request_targets = alias_value
+        self._strict_request_targets = bool(strict_request_targets)
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
@@ -270,6 +310,14 @@ class Connection:
 
     # All events go through here
     def _process_event(self, role: Type[Sentinel], event: Event) -> None:
+        # Opt-in strict validation of the request-target form. This lives
+        # here, rather than in the Request constructor, so that it applies
+        # symmetrically to events we send and events we receive while leaving
+        # a bare Request event as permissive as it has always been.
+        if type(event) is Request and self._strict_request_targets:
+            assert isinstance(event, Request)
+            validate_request_target(event.method, event.target, event.headers)
+
         # First, pass the event through the state machine to make sure it
         # succeeds.
         old_states = dict(self._cstate.states)

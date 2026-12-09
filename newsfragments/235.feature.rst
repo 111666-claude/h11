@@ -1,0 +1,17 @@
+Added an opt-in ``strict_request_targets`` argument to
+:class:`h11.Connection` (``strict_target_validation`` is accepted as an
+alias), which validates the request-target against the form that RFC
+9112 section 3.2 requires for the request method, on both the send and
+receive paths. ``CONNECT`` requests must use authority-form
+(``uri-host ":" port``), ``*`` is only accepted for ``OPTIONS``, and
+every other method must use origin-form (a path starting with ``/``)
+or an absolute-form URI such as ``http://example.com/path``. In strict
+mode an absolute-form target's authority must match the ``Host``
+header, comparing host names case-insensitively and ignoring userinfo.
+Invalid targets raise :exc:`h11.LocalProtocolError` from
+:meth:`h11.Connection.send` and :exc:`h11.RemoteProtocolError` from
+:meth:`h11.Connection.next_event`, deterministically at the request
+event regardless of how the incoming bytes are split across reads.
+:func:`h11.validate_request_target` is also exported for callers that
+want to run the same checks on a bare :class:`h11.Request`. The option
+defaults to ``False``, preserving h11's traditional lenient behavior.
