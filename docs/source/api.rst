@@ -395,6 +395,8 @@ The Connection object
 .. autoclass:: Connection
 
    .. automethod:: receive_data
+   .. automethod:: receive_buffer
+   .. automethod:: commit_received
    .. automethod:: next_event
    .. automethod:: send
    .. automethod:: send_with_data_passthrough
@@ -778,6 +780,43 @@ then you'll probably want logic that looks something like:
 And then your code that calls this will need to make sure to call it
 only at appropriate times (e.g., not immediately after receiving
 :class:`EndOfMessage` or :data:`PAUSED`).
+
+Writing directly into the receive buffer
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:meth:`~Connection.receive_data` copies the bytes you pass into h11's
+internal buffer. If your read API can fill a caller-provided buffer
+directly -- notably :meth:`socket.socket.recv_into` -- you can avoid that
+extra copy by reserving writable space inside h11's buffer and writing
+into the returned :class:`memoryview`:
+
+.. code-block:: python
+
+   # A fixed read buffer size matching your socket's usual chunk.
+   view = conn.receive_buffer(65536)
+   n = sock.recv_into(view)
+   conn.commit_received(n)
+
+   # Then drain events exactly as after receive_data():
+   while True:
+       event = conn.next_event()
+       if event is h11.NEED_DATA or event is h11.PAUSED:
+           break
+       handle(event)
+
+:meth:`~Connection.commit_received` releases the view and discards any
+unused reservation, so the view must not be used afterwards (and you
+must not keep a slice of it alive across the commit -- a live
+:class:`memoryview` export prevents the backing :class:`bytearray` from
+being resized and raises :exc:`BufferError` during parsing). A zero count
+means end-of-file, exactly like ``receive_data(b"")``. The returned view
+is itself a context manager, so ``with conn.receive_buffer(65536) as
+view:`` also works; just remember to call
+:meth:`~Connection.commit_received` with the number of bytes read inside
+the block. Events emitted from this path are identical in order and
+content to those from :meth:`~Connection.receive_data`; in particular,
+:attr:`Data.data <h11.Data.data>` always owns its own copy and never
+aliases the reused receive buffer.
 
 If your I/O is organized around a "push" strategy, where the network
 drives processing (e.g. you're using `Twisted

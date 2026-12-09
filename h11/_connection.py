@@ -69,6 +69,13 @@ class PAUSED(Sentinel, metaclass=Sentinel):
 DEFAULT_MAX_INCOMPLETE_EVENT_SIZE = 16 * 1024
 
 
+# Default size of the writable tail reservation handed out by
+# :meth:`Connection.receive_buffer`. This is just a hint for callers that
+# don't have a fixed socket read buffer of their own; any positive size
+# can be requested and only the bytes actually written are kept.
+DEFAULT_RECEIVE_BUFFER_SIZE = 64 * 1024
+
+
 # RFC 7230's rules for connection lifecycles:
 # - If either side says they want to close the connection, then the connection
 #   must close.
@@ -405,6 +412,93 @@ class Connection:
                 raise RuntimeError("received close, then received more data?")
             self._receive_buffer += data
         else:
+            self._receive_buffer_closed = True
+
+    def receive_buffer(self, sizehint: int = DEFAULT_RECEIVE_BUFFER_SIZE) -> memoryview:
+        """Reserve writable space in the receive buffer and return a
+        :class:`memoryview` that data can be written into directly.
+
+        This is the zero-extra-copy counterpart to :meth:`receive_data`:
+        instead of reading a chunk into a separate ``bytes`` object and
+        then copying it into h11's buffer, a network reader can pass the
+        returned view straight to :meth:`socket.socket.recv_into` (or any
+        other buffer-protocol writing API)::
+
+            view = conn.receive_buffer(65536)
+            n = sock.recv_into(view)
+            conn.commit_received(n)
+
+            # ...then drain events as usual:
+            while True:
+                event = conn.next_event()
+                ...
+
+        :meth:`commit_received` releases the view itself, so the caller
+        does not need to call ``view.release()`` (doing so is harmless).
+        The view covers exactly *sizehint* writable bytes at the end of
+        h11's internal buffer. The read may write fewer bytes (and must
+        never write more); :meth:`commit_received` is given the number of
+        bytes actually written and removes the unused reservation. No other
+        reference to a slice of the view may outlive the commit -- a live
+        memoryview export would prevent the buffer from being resized
+        (``BufferError``) while parsing.
+
+        A zero *count* passed to :meth:`commit_received` has the same
+        meaning as calling :meth:`receive_data` with ``b""``: it signals
+        end-of-file (the peer closed the connection). As with
+        :meth:`receive_data`, once EOF has been signalled, requesting
+        another writable buffer (or committing non-empty data) raises
+        :class:`RuntimeError`.
+
+        The returned :class:`memoryview` is itself a context manager, so
+        the view can also be released with ``with conn.receive_buffer(n)
+        as view:``; :meth:`commit_received` still has to be called with
+        the byte count inside the block.
+
+        Args:
+            sizehint (int):
+                How many writable bytes to reserve. Typically the size of
+                the caller's socket read buffer. Must be a positive
+                integer.
+
+        Returns:
+            A writable, contiguous :class:`memoryview` backed directly by
+            this connection's receive buffer.
+
+        Raises:
+            RuntimeError:
+                If EOF has already been signalled, or a previous
+                reservation has not yet been committed.
+            TypeError, ValueError:
+                If *sizehint* is not a positive integer.
+
+        """
+        if self._receive_buffer_closed:
+            raise RuntimeError("received close, then received more data?")
+        return self._receive_buffer.begin_write(sizehint)
+
+    def commit_received(self, count: int) -> None:
+        """Commit bytes written into the view returned by
+        :meth:`receive_buffer`.
+
+        *count* is the number of bytes written by the read (e.g. the
+        return value of ``socket.recv_into``). It must be between zero and
+        the reservation size. This releases the outstanding
+        :class:`memoryview` and trims any unused reserved space.
+
+        Passing ``0`` signals end-of-file, exactly like
+        ``receive_data(b"")``. After this call, process the newly
+        available data with :meth:`next_event` as usual.
+
+        Raises:
+            RuntimeError:
+                If EOF has already been signalled and another commit is
+                attempted (mirroring :meth:`receive_data`).
+        """
+        if self._receive_buffer_closed:
+            raise RuntimeError("received close, then received more data?")
+        self._receive_buffer.commit_write(count)
+        if count == 0:
             self._receive_buffer_closed = True
 
     def _extract_next_receive_event(

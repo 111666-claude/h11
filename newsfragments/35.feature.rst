@@ -1,0 +1,11 @@
+Added ``Connection.receive_buffer()`` and
+``Connection.commit_received()``, a public writable-buffer receive entry
+point that lets network readers such as ``socket.recv_into`` write
+received bytes directly into h11's internal receive buffer instead of
+going through ``Connection.receive_data(bytes)`` and an extra per-chunk
+copy. The new path produces identical ``Request``/``Data``/
+``EndOfMessage`` events and preserves the existing ``receive_data``
+behavior, including the ``b""`` end-of-file semantics (now available as
+``commit_received(0)``). The outstanding ``memoryview`` is released by
+``commit_received`` so normal parsing never hits a ``BufferError``, and
+``Data.data`` remains an independent copy.

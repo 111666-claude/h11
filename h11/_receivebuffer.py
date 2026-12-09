@@ -49,6 +49,14 @@ class ReceiveBuffer:
         self._data = bytearray()
         self._next_line_search = 0
         self._multiple_lines_search = 0
+        # State for the direct-write entry point used by
+        # Connection.receive_buffer()/commit_write(). While a writable view
+        # is outstanding, CPython forbids resizing the backing bytearray
+        # (BufferError), so we track the view and release it in
+        # commit_write() before trimming the unused reservation.
+        self._write_view: Optional[memoryview] = None
+        self._write_start = 0
+        self._write_size = 0
 
     def __iadd__(self, byteslike: Union[bytes, bytearray]) -> "ReceiveBuffer":
         self._data += byteslike
@@ -64,6 +72,78 @@ class ReceiveBuffer:
     def __bytes__(self) -> bytes:
         return bytes(self._data)
 
+    def begin_write(self, size: int) -> memoryview:
+        """Reserve *size* writable bytes at the end of the buffer.
+
+        Returns a writable, contiguous :class:`memoryview` over the
+        reserved region (which is zero-filled). The caller writes received
+        bytes into it directly -- e.g. via ``socket.recv_into`` -- and then
+        calls :meth:`commit_write` with the number of bytes actually
+        written.
+
+        The returned view is owned by this buffer until :meth:`commit_write`
+        releases it. In particular, the caller must not keep a slice of the
+        view alive across :meth:`commit_write` or a subsequent
+        :meth:`maybe_extract_*` call, because any live export prevents the
+        backing :class:`bytearray` from being resized.
+        """
+        if self._write_view is not None:
+            raise RuntimeError(
+                "a writable receive view is already outstanding; "
+                "call commit_write() before reserving another"
+            )
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError("reservation size must be an integer")
+        if size <= 0:
+            raise ValueError("reservation size must be positive")
+        start = len(self._data)
+        # Grow the backing storage by the reservation. The new tail is the
+        # region handed to the caller; unused bytes are removed by
+        # commit_write().
+        self._data.extend(b"\x00" * size)
+        view = memoryview(self._data)[start : start + size]
+        self._write_view = view
+        self._write_start = start
+        self._write_size = size
+        return view
+
+    def commit_write(self, count: int) -> None:
+        """Commit the first *count* bytes written into the view from
+        :meth:`begin_write`.
+
+        Releases the outstanding view (so parsing can resize the buffer)
+        and discards any part of the reservation that was not written.
+        """
+        view = self._write_view
+        if view is None:
+            raise RuntimeError("no writable receive view is outstanding")
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise TypeError("written count must be an integer")
+        if count < 0 or count > self._write_size:
+            raise ValueError(
+                f"written count {count} is outside the reserved range "
+                f"[0, {self._write_size}]"
+            )
+        # Release our export before resizing the bytearray: while a
+        # memoryview of a bytearray is alive, deleting/extending it raises
+        # BufferError ("Existing exports of data: object cannot be
+        # re-sized"). release() is idempotent on CPython 3.14 and is also
+        # safe if the caller already released the same view.
+        try:
+            view.release()
+        except ValueError:
+            # Some older CPython builds reject releasing an already
+            # released memoryview; the export is gone either way.
+            pass
+        start = self._write_start
+        reserved_end = start + self._write_size
+        written_end = start + count
+        if written_end < reserved_end:
+            del self._data[written_end:reserved_end]
+        self._write_view = None
+        self._write_start = 0
+        self._write_size = 0
+
     def _extract(self, count: int) -> bytearray:
         # extracting an initial slice of the data buffer and return it
         out = self._data[:count]
@@ -78,11 +158,12 @@ class ReceiveBuffer:
         """
         Extract a fixed number of bytes from the buffer.
         """
-        out = self._data[:count]
-        if not out:
+        if count <= 0 or not self._data:
             return None
-
-        return self._extract(count)
+        # Cap at the buffered length: _extract slices/deletes with the
+        # given count anyway, and passing the capped length avoids making
+        # a second temporary slice for the emptiness check below.
+        return self._extract(min(count, len(self._data)))
 
     def maybe_extract_next_line(self) -> Optional[bytearray]:
         """
