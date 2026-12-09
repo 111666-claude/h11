@@ -1,0 +1,11 @@
+Added an optional ``max_body_size`` argument to :class:`h11.Connection`,
+which sets a cumulative budget, in actual message-body octets, for each
+incoming request or response. The count covers only payload octets in
+:class:`h11.Data` events, so Content-Length, chunked (chunk metadata and
+trailers are excluded), and EOF-delimited (HTTP/1.0) bodies are all
+limited the same way. The limit is inclusive: a body exactly
+``max_body_size`` octets long completes, and the first body read that
+exceeds it raises :exc:`h11.RemoteProtocolError` (with
+``error_status_hint=413``) and puts the peer state in ``ERROR``. The
+budget resets for every new request/response cycle. It defaults to
+``None`` (no limit), preserving the previous behavior.

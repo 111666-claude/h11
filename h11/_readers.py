@@ -119,10 +119,43 @@ def maybe_read_from_SEND_RESPONSE_server(
     )
 
 
+class _BodyBudget:
+    """Cumulative budget for the actual body octets of one message.
+
+    Each body reader owns one of these for the single message it is
+    parsing, so the count starts at zero for every request/response
+    cycle. Only payload octets extracted from body data are fed to
+    :meth:`account`; chunk-size lines, chunk footers, and trailer fields
+    are consumed by the chunked reader itself and are never counted.
+
+    The limit is inclusive: exactly ``max_bytes`` body octets are
+    allowed. The accounting call that would make the cumulative total
+    exceed it raises :class:`LocalProtocolError`;
+    :meth:`Connection.next_event` translates that into
+    :class:`RemoteProtocolError` and moves the peer state to ``ERROR``.
+    """
+
+    def __init__(self, max_bytes: Optional[int]) -> None:
+        self._max_bytes = max_bytes
+        self.bytes_received = 0
+
+    def account(self, octet_count: int) -> None:
+        self.bytes_received += octet_count
+        if self._max_bytes is not None and self.bytes_received > self._max_bytes:
+            raise LocalProtocolError(
+                "received message body exceeds the configured body budget "
+                "({} body octets received, max_body_size={})".format(
+                    self.bytes_received, self._max_bytes
+                ),
+                error_status_hint=413,
+            )
+
+
 class ContentLengthReader:
-    def __init__(self, length: int) -> None:
+    def __init__(self, length: int, max_body_size: Optional[int] = None) -> None:
         self._length = length
         self._remaining = length
+        self._body_budget = _BodyBudget(max_body_size)
 
     def __call__(self, buf: ReceiveBuffer) -> Union[Data, EndOfMessage, None]:
         if self._remaining == 0:
@@ -131,6 +164,7 @@ class ContentLengthReader:
         if data is None:
             return None
         self._remaining -= len(data)
+        self._body_budget.account(len(data))
         return Data(data=data)
 
     def read_eof(self) -> NoReturn:
@@ -146,12 +180,13 @@ chunk_header_re = re.compile(chunk_header.encode("ascii"))
 
 
 class ChunkedReader:
-    def __init__(self) -> None:
+    def __init__(self, max_body_size: Optional[int] = None) -> None:
         self._bytes_in_chunk = 0
         # After reading a chunk, we have to throw away the trailing \r\n.
         # This tracks the bytes that we need to match and throw away.
         self._bytes_to_discard = b""
         self._reading_trailer = False
+        self._body_budget = _BodyBudget(max_body_size)
 
     def __call__(self, buf: ReceiveBuffer) -> Union[Data, EndOfMessage, None]:
         if self._reading_trailer:
@@ -196,6 +231,11 @@ class ChunkedReader:
         if data is None:
             return None
         self._bytes_in_chunk -= len(data)
+        # Only chunk payload octets count against the body budget; the
+        # chunk-size line, chunk extensions, the trailing CRLF, and the
+        # trailer are parsed elsewhere in this reader and never reach
+        # this accounting.
+        self._body_budget.account(len(data))
         if self._bytes_in_chunk == 0:
             self._bytes_to_discard = b"\r\n"
             chunk_end = True
@@ -211,10 +251,14 @@ class ChunkedReader:
 
 
 class Http10Reader:
+    def __init__(self, max_body_size: Optional[int] = None) -> None:
+        self._body_budget = _BodyBudget(max_body_size)
+
     def __call__(self, buf: ReceiveBuffer) -> Optional[Data]:
         data = buf.maybe_extract_at_most(999999999)
         if data is None:
             return None
+        self._body_budget.account(len(data))
         return Data(data=data)
 
     def read_eof(self) -> EndOfMessage:
