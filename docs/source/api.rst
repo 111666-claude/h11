@@ -617,11 +617,15 @@ responses flowing through the same connection we need to be careful
 not to get confused about which request goes with which response.
 
 h11 considers a connection to be reusable if, and only if, both
-sides (a) speak HTTP/1.1 (HTTP/1.0 did have some complex and fragile
-support for keep-alive bolted on, but h11 currently doesn't support
-that -- possibly this will be added in the future), and (b) neither
-side has explicitly disabled keep-alive by sending a ``Connection:
-close`` header.
+sides (a) speak HTTP/1.1 -- or are using the explicitly opt-in
+HTTP/1.0 keep-alive mode (pass ``allow_http10_keep_alive=True`` to
+:class:`Connection`; in that mode an HTTP/1.0 cycle is reusable only
+when both messages explicitly carry ``Connection: keep-alive`` and
+both have a definite self-delimiting ``Content-Length`` length) -- and
+(b) neither side has explicitly disabled keep-alive by sending a
+``Connection: close`` header. With the default settings, any HTTP/1.0
+peer still disables keep-alive and the connection moves to
+:data:`MUST_CLOSE` after the cycle, exactly as in older h11 versions.
 
 If you plan to make only a single request or response and then close
 the connection, you should manually set the ``Connection: close``

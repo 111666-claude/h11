@@ -1,5 +1,6 @@
 # This contains the main Connection class. Everything in h11 revolves around
 # this.
+from functools import partial
 from typing import (
     Any,
     Callable,
@@ -42,7 +43,7 @@ from ._util import (  # Import the internal things we need
     RemoteProtocolError,
     Sentinel,
 )
-from ._writers import WRITERS, WritersType
+from ._writers import write_any_response, write_request, WRITERS, WritersType
 
 # Everything in __all__ gets re-exported as part of the h11 public API.
 __all__ = ["Connection", "NEED_DATA", "PAUSED"]
@@ -77,16 +78,39 @@ DEFAULT_MAX_INCOMPLETE_EVENT_SIZE = 16 * 1024
 #   (and even this is a mess -- e.g. if you're implementing a proxy then
 #   sending Connection: keep-alive is forbidden).
 #
-# We simplify life by simply not supporting keep-alive with HTTP/1.0 peers. So
-# our rule is:
-# - If someone says Connection: close, we will close
-# - If someone uses HTTP/1.0, we will close.
-def _keep_alive(event: Union[Request, Response]) -> bool:
+# Historically h11 simplified life by simply not supporting keep-alive with
+# HTTP/1.0 peers: any HTTP/1.0 message disabled keep-alive, so the connection
+# went to MUST_CLOSE after the cycle. That remains the default.
+#
+# Passing allow_http10_keep_alive=True to Connection opts into the old
+# RFC 1945-style persistent-connection mode. Even then, a cycle is only
+# reusable when the message under consideration (and, checked separately for
+# the other message, its peer) explicitly agrees with Connection: keep-alive
+# and has a definite self-delimiting length (Content-Length; a bodyless
+# GET/HEAD implicitly has length 0). An EOF-delimited body (the "http/1.0"
+# framing), chunked framing, or a truncated body can never support reuse.
+# HTTP/1.1 semantics are untouched by the flag.
+def _keep_alive(
+    event: Union[Request, Response],
+    allow_http10_keep_alive: bool = False,
+    request_method: Optional[bytes] = None,
+) -> bool:
     connection = get_comma_header(event.headers, b"connection")
     if b"close" in connection:
         return False
     if getattr(event, "http_version", b"1.1") < b"1.1":
-        return False
+        if not allow_http10_keep_alive:
+            # Default h11 behavior: HTTP/1.0 always closes after the cycle.
+            return False
+        # Opt-in HTTP/1.0 keep-alive: this message must itself explicitly
+        # offer keep-alive, and its body must be self-delimiting. The same
+        # check runs for the request and the response, so reuse is only
+        # possible when both sides have agreed and both bodies are framed.
+        if b"keep-alive" not in connection:
+            return False
+        framing_type, _ = _body_framing(cast(bytes, request_method), event)
+        if framing_type != "content-length":
+            return False
     return True
 
 
@@ -162,14 +186,63 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        allow_http10_keep_alive (bool):
+            Opt in to the old HTTP/1.0 ``Connection: keep-alive``
+            persistent-connection mode. Defaults to ``False``, which
+            preserves h11's historical behavior: any HTTP/1.0 request or
+            response disables keep-alive and the connection moves to
+            :data:`MUST_CLOSE` after the cycle, and h11 refuses to emit
+            HTTP/1.0 request/response lines.
+
+            When set to ``True``, an HTTP/1.0 connection may be reused for
+            another request/response cycle (via :meth:`start_next_cycle`)
+            if and only if both sides explicitly agree with
+            ``Connection: keep-alive`` and both messages have a definite,
+            self-delimiting length (``Content-Length``, including the
+            implicit length 0 of a bodyless ``GET``/``HEAD``). A
+            ``Connection: close`` on either side, an EOF-delimited
+            lengthless response, a truncated body, or a protocol switch
+            still forces the connection to close. In this mode h11 may
+            also emit legal ``HTTP/1.0`` request/response lines for events
+            constructed with ``http_version="1.0"`` (instead of refusing
+            them or rewriting them to 1.1), and as a server it adds
+            ``Connection: keep-alive`` to eligible HTTP/1.0 responses that
+            do not already carry a ``Connection`` header. HTTP/1.1
+            behavior is completely unaffected.
+
+            The keyword aliases ``http10_keep_alive``,
+            ``http10_keepalive``, ``enable_http10_keep_alive``,
+            ``keep_alive_http10`` and ``allow_http_1_0_keep_alive`` are
+            accepted as alternative names for this argument.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        allow_http10_keep_alive: bool = False,
+        *,
+        http10_keep_alive: Optional[bool] = None,
+        http10_keepalive: Optional[bool] = None,
+        enable_http10_keep_alive: Optional[bool] = None,
+        keep_alive_http10: Optional[bool] = None,
+        allow_http_1_0_keep_alive: Optional[bool] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
+        # The feature has one canonical name plus a handful of descriptive
+        # aliases; any explicitly supplied alias wins over the canonical
+        # parameter, so callers can name the opt-in flag however they expect.
+        for alias_value in (
+            http10_keep_alive,
+            http10_keepalive,
+            enable_http10_keep_alive,
+            keep_alive_http10,
+            allow_http_1_0_keep_alive,
+        ):
+            if alias_value is not None:
+                allow_http10_keep_alive = alias_value
+        self._allow_http10_keep_alive = bool(allow_http10_keep_alive)
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
@@ -303,7 +376,9 @@ class Connection:
         # this is not supposed to happen. In any case, if it does happen, we
         # ignore it.
         if type(event) in (Request, Response) and not _keep_alive(
-            cast(Union[Request, Response], event)
+            cast(Union[Request, Response], event),
+            allow_http10_keep_alive=self._allow_http10_keep_alive,
+            request_method=self._request_method,
         ):
             self._cstate.process_keep_alive_disabled()
 
@@ -335,7 +410,17 @@ class Connection:
         else:
             # General case: the io_dict just has the appropriate reader/writer
             # for this state
-            return io_dict.get((role, state))  # type: ignore[return-value]
+            io_object = io_dict.get((role, state))
+            if (
+                io_dict is WRITERS
+                and self._allow_http10_keep_alive
+                and (io_object is write_request or io_object is write_any_response)
+            ):
+                # The stock header writers only emit HTTP/1.1; in the opt-in
+                # HTTP/1.0 keep-alive mode they are allowed to write a legal
+                # HTTP/1.0 request/response line for events that ask for it.
+                return partial(io_object, allow_http10=True)
+            return cast(Optional[Callable[..., Any]], io_object)
 
     # This must be called after any action that might have caused
     # self._cstate.states to change.
@@ -635,14 +720,41 @@ class Connection:
                 # or else we did get a valid HTTP/1.0 request, so we know that
                 # they don't understand chunked encoding.
                 headers = set_comma_header(headers, b"transfer-encoding", [])
-                # This is actually redundant ATM, since currently we
-                # unconditionally disable keep-alive when talking to HTTP/1.0
-                # peers. But let's be defensive just in case we add
-                # Connection: keep-alive support later:
+                # An unknown-length HTTP/1.0 body is EOF-delimited, so even
+                # in the opt-in keep-alive mode the connection must close
+                # after it; need_close drives the Connection: close header
+                # added below. (HEAD responses always have length 0, so they
+                # are handled by the content-length special case above.)
                 if self._request_method != b"HEAD":
                     need_close = True
             else:
                 headers = set_comma_header(headers, b"transfer-encoding", [b"chunked"])
+
+        connection_tokens = set(get_comma_header(headers, b"connection"))
+        # Opt-in HTTP/1.0 keep-alive negotiation on the way out.
+        #
+        # Reusing an HTTP/1.0 connection requires the server (us) to
+        # explicitly agree as well as the client. The incoming request has
+        # already been through _keep_alive(), so if self._cstate.keep_alive
+        # is still True then the request side negotiated successfully
+        # (explicit Connection: keep-alive plus a definite request length).
+        # If *this* response is itself a legal HTTP/1.0 message with a
+        # self-delimiting length and neither side has asked for close, make
+        # our agreement visible on the wire by adding Connection:
+        # keep-alive -- unless the application already supplied a Connection
+        # header, in which case we leave it exactly as written.
+        if (
+            self._allow_http10_keep_alive
+            and response.http_version < b"1.1"
+            and framing_type == "content-length"
+            and self._cstate.keep_alive
+            and b"close" not in connection_tokens
+            and b"keep-alive" not in connection_tokens
+        ):
+            connection_tokens.add(b"keep-alive")
+            headers = set_comma_header(
+                headers, b"connection", sorted(connection_tokens)
+            )
 
         if not self._cstate.keep_alive or need_close:
             # Make sure Connection: close is set

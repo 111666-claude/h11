@@ -1,0 +1,17 @@
+Added an explicitly opt-in HTTP/1.0 persistent-connection mode to
+:class:`h11.Connection`, enabled with ``allow_http10_keep_alive=True``
+(``http10_keep_alive`` and ``enable_http10_keep_alive`` are accepted as
+aliases). When enabled, an HTTP/1.0 connection can run multiple
+request/response cycles via :meth:`h11.Connection.start_next_cycle`
+provided both messages explicitly carry ``Connection: keep-alive`` and
+both have a definite self-delimiting length (``Content-Length``,
+including the implicit length 0 of a bodyless ``GET``/``HEAD``). h11
+can then emit legal ``HTTP/1.0`` request and response lines instead of
+refusing them, and as a server it automatically adds
+``Connection: keep-alive`` to eligible HTTP/1.0 responses.
+``Connection: close`` on either side, EOF-delimited lengthless bodies,
+truncated bodies, and protocol switches still force the connection to
+close. The default behavior is unchanged: without the flag, HTTP/1.0
+peers still always enter :data:`h11.MUST_CLOSE` after the cycle and
+emitting HTTP/1.0 events raises :class:`h11.LocalProtocolError`;
+HTTP/1.1 semantics are unaffected.
